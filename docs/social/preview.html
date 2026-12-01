@@ -1,0 +1,50 @@
+<!doctype html>
+<!-- GitHub social preview (1280x640). Export:
+     chrome --headless --hide-scrollbars --window-size=1280,640 --screenshot=docs\social\preview.png docs\social\preview.html -->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  @font-face { font-family: Geist; src: url(../../desktop/assets/fonts/Geist-500.ttf); font-weight: 500; }
+  @font-face { font-family: Geist; src: url(../../desktop/assets/fonts/Geist-600.ttf); font-weight: 600; }
+  @font-face { font-family: Geist; src: url(../../desktop/assets/fonts/Geist-400.ttf); font-weight: 400; }
+  * { margin: 0; box-sizing: border-box; }
+  html, body { width: 1280px; height: 640px; overflow: hidden; }
+  body {
+    position: relative;
+    font-family: Geist, sans-serif;
+    color: #fafafa;
+    background:
+      radial-gradient(620px 420px at 88% 46%, rgba(198, 244, 50, 0.10), transparent 70%),
+      linear-gradient(160deg, #1b1b1f 0%, #0e0e10 100%);
+    -webkit-font-smoothing: antialiased;
+  }
+  .copy { position: absolute; left: 80px; top: 0; bottom: 0; width: 440px;
+          display: flex; flex-direction: column; justify-content: center; }
+  .brand { display: flex; align-items: center; gap: 18px; margin-bottom: 40px; }
+  .brand img { width: 72px; height: 72px; border-radius: 18px;
+               box-shadow: 0 0 0 1px rgba(255,255,255,0.06), 0 12px 32px rgba(0,0,0,0.5); }
+  .brand span { font-size: 44px; font-weight: 600; letter-spacing: -0.02em; }
+  h1 { font-size: 44px; line-height: 1.1; font-weight: 600; letter-spacing: -0.025em; text-wrap: balance; }
+  h1 em { font-style: normal; color: #c6f432; white-space: nowrap; }
+  p { margin-top: 24px; font-size: 20px; line-height: 1.5; color: #a1a1aa; }
+  .shots { position: absolute; left: 640px; top: 96px; }
+  .pc { width: 640px; border-radius: 14px; display: block;
+        box-shadow: 0 0 0 1px rgba(255,255,255,0.08), 0 30px 80px rgba(0,0,0,0.65); }
+  .phone { position: absolute; left: -100px; top: 150px; width: 184px; border-radius: 26px;
+           border: 6px solid #2a2a2e;
+           box-shadow: 0 0 0 1px rgba(255,255,255,0.08), 0 24px 60px rgba(0,0,0,0.7); }
+</style>
+</head>
+<body>
+  <div class="copy">
+    <div class="brand"><img src="../../desktop/assets/icon.png" alt=""><span>Lumicam</span></div>
+    <h1>Your Android phone as a <em>Windows 11 webcam</em> and PC speaker.</h1>
+    <p>Over Wi-Fi, end-to-end encrypted. AI background blur on the PC. No account. Open source, in Rust.</p>
+  </div>
+  <div class="shots">
+    <img class="pc" src="../screenshots/desktop.png" alt="">
+    <img class="phone" src="../screenshots/phone.png" alt="">
+  </div>
+</body>
+</html>
