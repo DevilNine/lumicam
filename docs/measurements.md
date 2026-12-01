@@ -1,19 +1,19 @@
-# How Lente was measured
+# How Lumicam was measured
 
 All numbers in the README come from real runs, not estimates. Setup:
 
 - **Phone:** Motorola Moto G54 5G (MediaTek Dimensity 7020), Android 16, back camera, Wi-Fi 5 GHz.
 - **PC:** Windows 11, Intel Core i5-12400F, RTX 3060, same router. Video decoding and effects run on the CPU.
-- **Lente 2.0.0**, 1080p, 10 Mb/s unless noted.
+- **Lumicam 2.0.0**, 1080p, 10 Mb/s unless noted.
 
 ## Video
 
 | Test | How | Result |
 |---|---|---|
-| Frame rate with AI background blur | `lente.log` reports every 10 s how many frames arrived, were decoded and were delivered | 600 frames in 10 s at 60 FPS, 0 dropped by the phone or the PC |
+| Frame rate with AI background blur | `lumicam.log` reports every 10 s how many frames arrived, were decoded and were delivered | 600 frames in 10 s at 60 FPS, 0 dropped by the phone or the PC |
 | Extra delay under load | Phone pushes 32 MB/s of other traffic over the same Wi-Fi while streaming; the PC logs "extra delay" (arrival time minus frame timestamp, against the lowest value of the last 10 s) | 3–19 ms |
-| Recovery from a stall | `Lente.exe` frozen for 3 s with `NtSuspendProcess` | 2,709 ms extra delay right after, 16 ms 10 s later; the phone cut the bitrate from 10 to 2.5 Mb/s and raised it back |
-| Windows camera | `tools/testar-camera.ps1`: `ffmpeg` opens the **Lente** camera through DirectShow like any app | 296 frames in 10 s at 30 FPS |
+| Recovery from a stall | `Lumicam.exe` frozen for 3 s with `NtSuspendProcess` | 2,709 ms extra delay right after, 16 ms 10 s later; the phone cut the bitrate from 10 to 2.5 Mb/s and raised it back |
+| Windows camera | `tools/testar-camera.ps1`: `ffmpeg` opens **Lumicam Camera** through DirectShow like any app | 567 frames in 10 s (~57 FPS) with the phone at 1080p60; ~21 FPS of the still image while paused |
 
 ## Sound
 
@@ -46,7 +46,7 @@ What this shows: the camera is what costs battery (~+630 mA over idle); sound ad
 phone's Wi-Fi doze between packets, and polling the phone over ADB-over-Wi-Fi every 5 s keeps the
 Wi-Fi awake, so this method cannot show it. A longer test without ADB (battery % over an hour) is still to do.
 
-Earlier run (Lente 1.x, 30 FPS, 5 min per mode, `tools/medir-consumo.ps1`): 1080p 8 Mb/s 750 mA;
+Earlier run (Lumicam 1.x, 30 FPS, 5 min per mode, `tools/medir-consumo.ps1`): 1080p 8 Mb/s 750 mA;
 720p 5 Mb/s 691 mA; the same image through scrcpy over ADB 775 mA. Most of the power goes to the
-phone's own camera processing (~2 cores in `camerahalserver`), not to Lente (16% of one core).
+phone's own camera processing (~2 cores in `camerahalserver`), not to Lumicam (16% of one core).
 Leaving the phone's screen on costs a lot: 933 mA in the same test.

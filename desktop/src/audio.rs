@@ -9,7 +9,7 @@
 //! * modo economia: blocos de 60 ms (menos pacotes = rádio acordando menos vezes).
 use crate::core::Shared;
 use crate::log;
-use lente_proto::{AudioCfg, Msg, Sealer};
+use lumicam_proto::{AudioCfg, Msg, Sealer};
 use std::collections::VecDeque;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};

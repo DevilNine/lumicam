@@ -26,11 +26,11 @@ body:
   - type: input
     id: version
     attributes:
-      label: Lente version
+      label: Lumicam version
       placeholder: e.g. 2.0.0
   - type: textarea
     id: log
     attributes:
       label: Log
-      description: Last lines of `%APPDATA%\Lente\lente.log`. Remove IP addresses and names you do not want to share.
+      description: Last lines of `%APPDATA%\Lumicam\lumicam.log`. Remove IP addresses and names you do not want to share.
       render: text

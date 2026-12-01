@@ -1,4 +1,4 @@
-//! Núcleo do app Android "Lente" (biblioteca nativa carregada pelo shim Java).
+//! Núcleo do app Android "Lumicam" (biblioteca nativa carregada pelo shim Java).
 //! Só compila de verdade para Android; no Windows vira uma biblioteca vazia.
 #![allow(clippy::missing_safety_doc)]
 

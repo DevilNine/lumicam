@@ -3,7 +3,7 @@
 use crate::audio::AudioOut;
 use crate::camera::{self, CamExtra, CamStream, EncCtl};
 use crate::store::Store;
-use lente_proto::*;
+use lumicam_proto::*;
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::io;
@@ -74,7 +74,7 @@ pub fn start(files_dir: &str, name: &str) {
     std::thread::Builder::new().name("descoberta".into()).spawn(move || discovery(a)).ok();
     let a = app.clone();
     std::thread::Builder::new().name("servidor".into()).spawn(move || server(a)).ok();
-    log::info!("Lente iniciado, id {}", app.store.lock().unwrap().device_id);
+    log::info!("Lumicam iniciado, id {}", app.store.lock().unwrap().device_id);
 }
 
 impl App {
@@ -162,7 +162,7 @@ fn discovery(app: Arc<App>) {
                 Ok(v) => v,
                 Err(_) => break,
             };
-            if !buf[..n].starts_with(b"LENTE?") {
+            if !buf[..n].starts_with(b"LUMICAM?") {
                 continue;
             }
             let a = Announce {
@@ -187,18 +187,28 @@ fn server(app: Arc<App>) {
                 continue;
             }
         };
+        // teto de conexões ao mesmo tempo: um PC usa 1–2; o resto é engano ou alguém enchendo a fila
+        static OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         for s in l.incoming() {
             let Ok(s) = s else { continue };
+            if OPEN.load(Ordering::SeqCst) >= 8 {
+                let _ = s.shutdown(Shutdown::Both);
+                continue;
+            }
+            OPEN.fetch_add(1, Ordering::SeqCst);
             let a = app.clone();
-            std::thread::Builder::new()
+            let spawned = std::thread::Builder::new()
                 .name("conexao".into())
                 .spawn(move || {
                     let peer = s.peer_addr().map(|p| p.to_string()).unwrap_or_default();
                     if let Err(e) = handle(&a, s) {
                         log::info!("conexão {peer} terminou: {e}");
                     }
-                })
-                .ok();
+                    OPEN.fetch_sub(1, Ordering::SeqCst);
+                });
+            if spawned.is_err() {
+                OPEN.fetch_sub(1, Ordering::SeqCst);
+            }
         }
     }
 }
@@ -238,6 +248,11 @@ fn handle(app: &Arc<App>, mut s: TcpStream) -> io::Result<()> {
     session(app, s, &pc_name, Opener::new(&k_in), Sealer::new(&k_out))
 }
 
+/// Um pareamento por vez (sem isso, quem está na rede abriria centenas de conexões em paralelo).
+static PAIR_BUSY: AtomicBool = AtomicBool::new(false);
+/// Erros seguidos e quando foi o último: 5 erros fecham o pareamento por 1 minuto.
+static PAIR_FAILS: Mutex<(u32, Option<Instant>)> = Mutex::new((0, None));
+
 fn pairing(app: &Arc<App>, mut s: TcpStream, pc_id: &str, pc_name: &str, dev: &str) -> io::Result<()> {
     if !app.pairing_allowed.load(Ordering::SeqCst) {
         write_json(
@@ -246,6 +261,24 @@ fn pairing(app: &Arc<App>, mut s: TcpStream, pc_id: &str, pc_name: &str, dev: &s
         )?;
         return Err(err("pareamento fechado"));
     }
+    {
+        let f = PAIR_FAILS.lock().unwrap();
+        if f.0 >= 5 && f.1.map(|t| t.elapsed() < Duration::from_secs(60)).unwrap_or(false) {
+            let _ = write_json(&mut s, &Hs::Error { code: "pairing_locked".into(), msg: "pairing_locked".into() });
+            return Err(err("pareamento bloqueado por 1 minuto (muitos códigos errados)"));
+        }
+    }
+    if PAIR_BUSY.swap(true, Ordering::SeqCst) {
+        let _ = write_json(&mut s, &Hs::Error { code: "pairing_busy".into(), msg: "pairing_busy".into() });
+        return Err(err("já há um pareamento em andamento"));
+    }
+    struct Release;
+    impl Drop for Release {
+        fn drop(&mut self) {
+            PAIR_BUSY.store(false, Ordering::SeqCst);
+        }
+    }
+    let _release = Release;
     let code = random_code();
     app.ui(|u| u.pair_code = Some(code.clone()));
     app.event("pair_code");
@@ -269,6 +302,22 @@ fn pairing(app: &Arc<App>, mut s: TcpStream, pc_id: &str, pc_name: &str, dev: &s
     })();
     app.ui(|u| u.pair_code = None);
     app.event(if result.is_ok() { "paired" } else { "pair_failed" });
+    {
+        let mut f = PAIR_FAILS.lock().unwrap();
+        if result.is_ok() {
+            *f = (0, None);
+        } else {
+            // janela de 1 minuto: erro antigo não conta
+            if f.1.map(|t| t.elapsed() > Duration::from_secs(60)).unwrap_or(true) {
+                f.0 = 0;
+            }
+            *f = (f.0 + 1, Some(Instant::now()));
+        }
+    }
+    if result.is_err() {
+        // freia tentativas seguidas: com o bloqueio de 1 min a cada 5 erros, dá ~6 mil chutes por dia (1 milhão de códigos)
+        std::thread::sleep(Duration::from_secs(2));
+    }
     result
 }
 

@@ -1,18 +1,18 @@
 # Security policy
 
-Lente sends your camera and your PC's sound over your local network, so security bugs matter.
+Lumicam sends your camera and your PC's sound over your local network, so security bugs matter.
 
 ## Reporting a vulnerability
 
 Please **do not open a public issue**. Use
-[GitHub private vulnerability reporting](https://github.com/DevilNine/lente/security/advisories/new)
+[GitHub private vulnerability reporting](https://github.com/DevilNine/lumicam/security/advisories/new)
 instead. You should get an answer within 7 days.
 
 ## Supported versions
 
 Only the latest release gets security fixes.
 
-## How Lente protects the stream
+## How Lumicam protects the stream
 
 - **Pairing:** SPAKE2 with the 6-digit code shown on the phone screen. Someone on the same network
   cannot learn the key without seeing the screen, and every wrong guess burns the code.

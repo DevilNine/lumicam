@@ -105,8 +105,8 @@ fn run(rx: Receiver<VIn>, sh: Arc<Shared>, shm: Shm) {
     let mut dec = Decoder::new().ok();
     let mut buf: Vec<u8> = Vec::new();
     let mut m = Meter { t0: Some(Instant::now()), ..Default::default() };
-    // diagnóstico: LENTE_DUMP=1 grava o H.264 recebido em %TEMP%\lente_dump.h264
-    let mut dump = std::env::var_os("LENTE_DUMP").and_then(|_| std::fs::File::create(std::env::temp_dir().join("lente_dump.h264")).ok());
+    // diagnóstico: LUMICAM_DUMP=1 grava o H.264 recebido em %TEMP%\lumicam_dump.h264
+    let mut dump = std::env::var_os("LUMICAM_DUMP").and_then(|_| std::fs::File::create(std::env::temp_dir().join("lumicam_dump.h264")).ok());
     for msg in rx {
         match msg {
             VIn::Reset => {

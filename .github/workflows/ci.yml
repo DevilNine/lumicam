@@ -28,12 +28,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Test protocol and desktop app
-        run: cargo test --locked -p lente-proto -p lente
+        run: cargo test --locked -p lumicam-proto -p lumicam
 
-      - name: Build Lente.exe
-        run: cargo build --locked --release -p lente
+      - name: Build Lumicam.exe
+        run: cargo build --locked --release -p lumicam
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Lente-exe
-          path: target/release/Lente.exe
+          name: Lumicam-exe
+          path: target/release/Lumicam.exe

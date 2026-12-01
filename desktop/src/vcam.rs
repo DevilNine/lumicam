@@ -1,21 +1,21 @@
-//! Câmera nativa do Windows 11 ("Lente Camera").
+//! Câmera nativa do Windows 11 ("Lumicam Camera").
 //!
 //! O Windows 11 aceita câmeras virtuais de verdade (`MFCreateVirtualCamera`), sem driver e sem
 //! DirectShow: elas aparecem para todos os apps (Discord, Teams, OBS, navegador, app Câmera).
 //! A fonte de vídeo é uma DLL COM (`camera/`, adaptada do VCamSample, MIT) que roda dentro do
 //! serviço FrameServer e lê os quadros desta memória compartilhada; um processo pequeno
-//! (`LenteCamHost.exe`) cria a câmera e a remove quando o Lente fecha.
+//! (`LumicamHost.exe`) cria a câmera e a remove quando o Lumicam fecha.
 //!
 //! Layout da memória: u32 magia @0 | u32 largura @4 | u32 altura @8 | u64 seq @16 | NV12 @64 | BGRA.
 //!
-//! Instalação: os dois binários vêm embutidos neste .exe. Na primeira vez o Lente se reabre como
-//! administrador (`--install-camera`), copia para `%ProgramFiles%\Lente` e registra a DLL.
+//! Instalação: os dois binários vêm embutidos neste .exe. Na primeira vez o Lumicam se reabre como
+//! administrador (`--install-camera`), copia para `%ProgramFiles%\Lumicam` e registra a DLL.
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
-use windows_sys::Win32::Security::{InitializeSecurityDescriptor, SetSecurityDescriptorDacl, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR};
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::Memory::{CreateFileMappingW, MapViewOfFile, FILE_MAP_WRITE, PAGE_READWRITE};
 use windows_sys::Win32::System::Threading::{OpenEventW, SetEvent};
 
@@ -28,11 +28,15 @@ const SIZE: usize = HDR + NV12 + BGRA;
 const MAGIC: u32 = 0x3147_4D43;
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// CLSID da fonte de vídeo (tem que bater com `camera/VCamSampleSource/dllmain.cpp`)
-pub const CLSID: &str = "{640fe5bd-50bb-4472-bf71-cb2e8d19bfb9}";
-pub const CAMERA_NAME: &str = "Lente Camera";
+/// (nova na 2.1.0: o Lente 2.0 usava {640fe5bd-...}, e o serviço de câmera do Windows reaproveitava
+/// a DLL antiga ainda carregada, que servia um quadro velho a ~4 FPS)
+pub const CLSID: &str = "{4f6cbaac-63c1-439f-b236-51972b5e4104}";
+/// CLSID do Lente 2.0, apagada do registro na instalação
+const OLD_CLSID: &str = "{640fe5bd-50bb-4472-bf71-cb2e8d19bfb9}";
+pub const CAMERA_NAME: &str = "Lumicam Camera";
 
-const HOST_BIN: &[u8] = include_bytes!(concat!(env!("LENTE_CAMERA_DIR"), "/VCamSample.exe"));
-const DLL_BIN: &[u8] = include_bytes!(concat!(env!("LENTE_CAMERA_DIR"), "/VCamSampleSource.dll"));
+const HOST_BIN: &[u8] = include_bytes!(concat!(env!("LUMICAM_CAMERA_DIR"), "/VCamSample.exe"));
+const DLL_BIN: &[u8] = include_bytes!(concat!(env!("LUMICAM_CAMERA_DIR"), "/VCamSampleSource.dll"));
 
 fn w(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -40,7 +44,7 @@ fn w(s: &str) -> Vec<u16> {
 
 pub fn install_dir() -> PathBuf {
     let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
-    PathBuf::from(pf).join("Lente")
+    PathBuf::from(pf).join("Lumicam")
 }
 
 /// Nome do arquivo com um pedaço do hash: uma versão nova nunca precisa sobrescrever a DLL que o
@@ -55,11 +59,11 @@ fn versioned(base: &str, ext: &str, bin: &[u8]) -> String {
 }
 
 fn host_path() -> PathBuf {
-    install_dir().join(versioned("LenteCamHost", "exe", HOST_BIN))
+    install_dir().join(versioned("LumicamHost", "exe", HOST_BIN))
 }
 
 fn dll_path() -> PathBuf {
-    install_dir().join(versioned("LenteCamSource", "dll", DLL_BIN))
+    install_dir().join(versioned("LumicamSource", "dll", DLL_BIN))
 }
 
 /// A DLL registrada no Windows é exatamente a que vem neste .exe?
@@ -133,12 +137,17 @@ pub fn install_elevated() -> Result<(), String> {
         std::fs::write(&dll, DLL_BIN).map_err(|e| format!("gravar {}: {e}", dll.display()))?;
     }
     regsvr32(&dll, false)?;
+    // a CLSID do Lente 2.0 não pode continuar apontando para cá
+    let _ = Command::new("reg")
+        .args(["delete", &format!(r"HKLM\SOFTWARE\Classes\CLSID\{OLD_CLSID}"), "/f"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
     // limpeza: versões antigas que não estão abertas
     if let Ok(rd) = std::fs::read_dir(&dir) {
         for e in rd.flatten() {
             let p = e.path();
             let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            if (name.starts_with("LenteCamHost-") || name.starts_with("LenteCamSource-")) && p != host && p != dll {
+            if (name.starts_with("LumicamHost-") || name.starts_with("LumicamSource-")) && p != host && p != dll {
                 let _ = std::fs::remove_file(&p);
             }
         }
@@ -184,17 +193,19 @@ unsafe impl Send for Shm {}
 impl Shm {
     pub fn create() -> Result<Shm, String> {
         unsafe {
-            // DACL nula: o serviço de câmera (LocalService) consegue abrir
-            let mut sd: SECURITY_DESCRIPTOR = std::mem::zeroed();
-            InitializeSecurityDescriptor(&mut sd as *mut _ as *mut _, 1);
-            SetSecurityDescriptorDacl(&mut sd as *mut _ as *mut _, 1, std::ptr::null(), 0);
-            let sa = SECURITY_ATTRIBUTES {
-                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: &mut sd as *mut _ as *mut _,
-                bInheritHandle: 0,
-            };
-            let name = w("Global\\LenteCam");
+            // Só quem precisa abre os quadros: o sistema, o serviço de câmera do Windows (Frame Server
+            // roda como LocalService), administradores e o dono (este usuário). Antes era DACL nula,
+            // e qualquer processo de qualquer usuário do PC conseguia ler ou trocar a imagem.
+            use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+            let sddl = w("D:P(A;;GA;;;SY)(A;;GA;;;LS)(A;;GA;;;BA)(A;;GA;;;OW)");
+            let mut psd: windows_sys::Win32::Security::PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut psd, std::ptr::null_mut()) == 0 {
+                return Err(format!("permissões da câmera: {}", std::io::Error::last_os_error()));
+            }
+            let sa = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: psd, bInheritHandle: 0 };
+            let name = w("Global\\LumicamFrames");
             let h = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, SIZE as u32, name.as_ptr());
+            windows_sys::Win32::Foundation::LocalFree(psd);
             if h.is_null() {
                 return Err(format!("memória da câmera: {}", std::io::Error::last_os_error()));
             }
@@ -254,13 +265,14 @@ impl Host {
             return Err("not_installed".into());
         }
         let c = Command::new(&host)
-            // sem aspas: o host lê "<pid> <nome>" direto da linha de comando`n            .raw_arg(format!("{} {CAMERA_NAME}", std::process::id()))
+            // sem aspas: o host lê "<pid> <nome>" direto da linha de comando
+            .raw_arg(format!("{} {CAMERA_NAME}", std::process::id()))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
-            .map_err(|e| format!("LenteCamHost: {e}"))?;
+            .map_err(|e| format!("LumicamHost: {e}"))?;
         self.child = Some(c);
         std::thread::sleep(Duration::from_millis(800));
         if let Some(st) = self.child.as_mut().and_then(|c| c.try_wait().ok().flatten()) {
@@ -272,7 +284,7 @@ impl Host {
 
     pub fn stop(&mut self) {
         unsafe {
-            let name = w("Local\\LenteStop");
+            let name = w("Local\\LumicamStop");
             let ev = OpenEventW(0x0002, 0, name.as_ptr());
             if !ev.is_null() {
                 SetEvent(ev);

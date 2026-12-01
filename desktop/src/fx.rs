@@ -107,6 +107,15 @@ pub enum Cutout {
     Chroma,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum CutQuality {
+    /// máscara da IA ampliada direto (mais leve)
+    Fast,
+    /// máscara encaixada nas bordas reais da imagem (filtro guiado em 960x540)
+    #[default]
+    High,
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(default)]
 pub struct FxConfig {
@@ -115,6 +124,7 @@ pub struct FxConfig {
     pub custom: Color,
     pub bg: Bg,
     pub cutout: Cutout,
+    pub quality: CutQuality,
     /// 0..1
     pub blur: f32,
     pub bg_image: String,
@@ -135,6 +145,7 @@ impl Default for FxConfig {
             custom: Color::default(),
             bg: Bg::None,
             cutout: Cutout::Ai,
+            quality: CutQuality::High,
             blur: 0.6,
             bg_image: String::new(),
             bg_color: [24, 24, 27],
@@ -468,10 +479,24 @@ impl Fx {
                 None
             }
         };
+        // limiar da borda da IA: "edge" alto = recorte mais justo
+        let lo = 0.2 + cfg.edge * 0.35;
+        let hi = lo + 0.3;
+        // alfa da IA em meia resolução (um valor por bloco 2x2 do NV12)
+        let alpha: Option<Vec<u8>> = mask.as_ref().map(|m| {
+            let prob = upscale_mask(m);
+            let q = if cfg.quality == CutQuality::High { fast_guided_filter(&half_luma(nv12), &prob, HW, HH, 4, 2e-3) } else { prob };
+            q.par_iter()
+                .map(|&v| {
+                    let t = ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
+                    (t * t * (3.0 - 2.0 * t) * 255.0) as u8
+                })
+                .collect()
+        });
         // fundo em NV12 pequeno (1/4) para o desfoque, ou a imagem/cor
         let bg_y_uv: BgSrc = match cfg.bg {
             Bg::Blur => {
-                self.blur_small(nv12, cfg.blur);
+                self.blur_small(nv12, cfg.blur, alpha.as_deref());
                 BgSrc::Small
             }
             Bg::Image => {
@@ -492,9 +517,6 @@ impl Fx {
         };
         let (ky, ku, kv) = rgb_to_yuv(cfg.key_color[0], cfg.key_color[1], cfg.key_color[2]);
         let _ = ky;
-        // limiar da borda da IA: "edge" alto = recorte mais justo
-        let lo = 0.2 + cfg.edge * 0.35;
-        let hi = lo + 0.3;
         let tol = 20.0 + cfg.key_tolerance * 90.0;
         let soft = 4.0 + cfg.key_softness * 50.0;
         let img = self.bg_img.as_ref().map(|b| b.1.as_slice()).unwrap_or(&[]);
@@ -507,21 +529,8 @@ impl Fx {
             for xb in 0..W / 2 {
                 let (u, v) = (uvrow[2 * xb], uvrow[2 * xb + 1]);
                 // alfa do bloco 2x2 (0..255)
-                let a: i32 = match &mask {
-                    Some(m) => {
-                        // bilinear na máscara pequena
-                        let fx = ((2 * xb) as f32 + 1.0) * MW as f32 / W as f32 - 0.5;
-                        let fy = ((2 * j) as f32 + 1.0) * MH as f32 / H as f32 - 0.5;
-                        let (x0, y0) = (fx.floor().clamp(0.0, (MW - 1) as f32) as usize, fy.floor().clamp(0.0, (MH - 1) as f32) as usize);
-                        let (x1, y1) = ((x0 + 1).min(MW - 1), (y0 + 1).min(MH - 1));
-                        let (wx, wy) = ((fx - x0 as f32).clamp(0.0, 1.0), (fy - y0 as f32).clamp(0.0, 1.0));
-                        let p = |x: usize, y: usize| m[y * MW + x] as f32 / 255.0;
-                        let top = p(x0, y0) * (1.0 - wx) + p(x1, y0) * wx;
-                        let bot = p(x0, y1) * (1.0 - wx) + p(x1, y1) * wx;
-                        let v = top * (1.0 - wy) + bot * wy;
-                        let t = ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
-                        (t * t * (3.0 - 2.0 * t) * 255.0) as i32
-                    }
+                let a: i32 = match &alpha {
+                    Some(al) => al[j * HW + xb] as i32,
                     None => {
                         let d = (((u as f32 - ku as f32).powi(2) + (v as f32 - kv as f32).powi(2)) as f32).sqrt();
                         (((d - tol) / soft).clamp(0.0, 1.0) * 255.0) as i32
@@ -564,33 +573,189 @@ impl Fx {
         });
     }
 
-    /// Fundo desfocado: reduz para 1/4 (YUV 4:4:4), desfoca com caixas e guarda em `small`.
-    fn blur_small(&mut self, nv12: &[u8], strength: f32) {
+    /// Fundo desfocado: reduz para 1/4 (YUV 4:4:4) e desfoca. Com o alfa da IA, a pessoa quase não
+    /// entra na média (convolução normalizada): sem isso a cor dela "vaza" no fundo e vira um halo.
+    fn blur_small(&mut self, nv12: &[u8], strength: f32, alpha: Option<&[u8]>) {
         let (sw, sh) = (W / 4, H / 4);
         let (yp, uv) = nv12.split_at(W * H);
-        let mut s = vec![0u8; sw * sh * 3];
-        s.par_chunks_mut(sw * 3).enumerate().for_each(|(y, row)| {
-            for x in 0..sw {
-                let mut acc = 0u32;
-                for dy in 0..4 {
-                    for dx in 0..4 {
-                        acc += yp[(y * 4 + dy) * W + x * 4 + dx] as u32;
+        let n = sw * sh;
+        let mut planes = vec![0f32; n * 4];
+        {
+            let (py, rest) = planes.split_at_mut(n);
+            let (pu, rest) = rest.split_at_mut(n);
+            let (pv, pw) = rest.split_at_mut(n);
+            py.par_chunks_mut(sw)
+                .zip(pu.par_chunks_mut(sw))
+                .zip(pv.par_chunks_mut(sw).zip(pw.par_chunks_mut(sw)))
+                .enumerate()
+                .for_each(|(y, ((ry, ru), (rv, rw)))| {
+                    for x in 0..sw {
+                        let mut acc = 0u32;
+                        for dy in 0..4 {
+                            for dx in 0..4 {
+                                acc += yp[(y * 4 + dy) * W + x * 4 + dx] as u32;
+                            }
+                        }
+                        let i = (y * 2) * W + x * 4;
+                        // peso do fundo: 1 onde é fundo, quase 0 na pessoa (nunca 0: evita buraco se ela se mexer)
+                        let w = match alpha {
+                            Some(a) => {
+                                let k = (2 * y) * HW + 2 * x;
+                                let av = (a[k] as f32 + a[k + 1] as f32 + a[k + HW] as f32 + a[k + HW + 1] as f32) / (4.0 * 255.0);
+                                1.0 - av * 0.98
+                            }
+                            None => 1.0,
+                        };
+                        ry[x] = acc as f32 / 16.0 * w;
+                        ru[x] = (uv[i] as f32 + uv[i + 2] as f32) / 2.0 * w;
+                        rv[x] = (uv[i + 1] as f32 + uv[i + 3] as f32) / 2.0 * w;
+                        rw[x] = w;
                     }
-                }
-                let i = (y * 2) * W + x * 4;
-                row[x * 3] = (acc / 16) as u8;
-                row[x * 3 + 1] = ((uv[i] as u32 + uv[i + 2] as u32) / 2) as u8;
-                row[x * 3 + 2] = ((uv[i + 1] as u32 + uv[i + 3] as u32) / 2) as u8;
-            }
-        });
-        let r = (2.0 + strength.clamp(0.0, 1.0) * 14.0) as usize;
-        // 3 passadas de caixa = quase gaussiano
-        for _ in 0..3 {
-            box_h(&mut s, sw, sh, r);
-            box_v(&mut s, sw, sh, r);
+                });
         }
+        let r = (2.0 + strength.clamp(0.0, 1.0) * 14.0) as usize;
+        let blurred: Vec<Vec<f32>> = planes
+            .par_chunks(n)
+            .map(|p| {
+                // 3 passadas de caixa = quase gaussiano
+                let mut b = p.to_vec();
+                for _ in 0..3 {
+                    b = box_blur(b, sw, sh, r);
+                }
+                b
+            })
+            .collect();
+        let mut s = vec![0u8; n * 3];
+        s.par_chunks_mut(3).enumerate().for_each(|(i, px)| {
+            let w = blurred[3][i].max(1e-4);
+            px[0] = (blurred[0][i] / w).clamp(0.0, 255.0) as u8;
+            px[1] = (blurred[1][i] / w).clamp(0.0, 255.0) as u8;
+            px[2] = (blurred[2][i] / w).clamp(0.0, 255.0) as u8;
+        });
         self.small = s;
     }
+}
+
+/// Meia resolução: um valor por bloco 2x2 do NV12 (bate 1:1 com o laço que mistura o fundo).
+const HW: usize = W / 2;
+const HH: usize = H / 2;
+
+/// Máscara 256x144 (0..255) -> probabilidade 0..1 em meia resolução, bilinear.
+fn upscale_mask(m: &[u8]) -> Vec<f32> {
+    let mut out = vec![0f32; HW * HH];
+    out.par_chunks_mut(HW).enumerate().for_each(|(j, row)| {
+        let fy = (j as f32 + 0.5) * MH as f32 / HH as f32 - 0.5;
+        let y0 = fy.floor().clamp(0.0, (MH - 1) as f32) as usize;
+        let y1 = (y0 + 1).min(MH - 1);
+        let wy = (fy - y0 as f32).clamp(0.0, 1.0);
+        for (xb, o) in row.iter_mut().enumerate() {
+            let fx = (xb as f32 + 0.5) * MW as f32 / HW as f32 - 0.5;
+            let x0 = fx.floor().clamp(0.0, (MW - 1) as f32) as usize;
+            let x1 = (x0 + 1).min(MW - 1);
+            let wx = (fx - x0 as f32).clamp(0.0, 1.0);
+            let p = |x: usize, y: usize| m[y * MW + x] as f32 / 255.0;
+            let top = p(x0, y0) * (1.0 - wx) + p(x1, y0) * wx;
+            let bot = p(x0, y1) * (1.0 - wx) + p(x1, y1) * wx;
+            *o = top * (1.0 - wy) + bot * wy;
+        }
+    });
+    out
+}
+
+/// Luminância em meia resolução, 0..1 (guia do filtro).
+fn half_luma(nv12: &[u8]) -> Vec<f32> {
+    let mut out = vec![0f32; HW * HH];
+    out.par_chunks_mut(HW).enumerate().for_each(|(j, row)| {
+        let (a, b) = (&nv12[(2 * j) * W..(2 * j + 1) * W], &nv12[(2 * j + 1) * W..(2 * j + 2) * W]);
+        for (x, o) in row.iter_mut().enumerate() {
+            *o = (a[2 * x] as f32 + a[2 * x + 1] as f32 + b[2 * x] as f32 + b[2 * x + 1] as f32) / (4.0 * 255.0);
+        }
+    });
+    out
+}
+
+/// Filtro guiado (He, Sun, Tang 2010) na versão rápida (He & Sun 2015): os coeficientes saem em metade da resolução (r já em
+/// pixels pequenos) e são aplicados na imagem cheia. ~4x mais barato, quase a mesma borda.
+fn fast_guided_filter(i: &[f32], p: &[f32], w: usize, h: usize, r: usize, eps: f32) -> Vec<f32> {
+    let (sw, sh) = (w / 2, h / 2);
+    let down = |src: &[f32]| -> Vec<f32> {
+        let mut o = vec![0f32; sw * sh];
+        o.par_chunks_mut(sw).enumerate().for_each(|(y, row)| {
+            for (x, v) in row.iter_mut().enumerate() {
+                let k = 2 * y * w + 2 * x;
+                *v = (src[k] + src[k + 1] + src[k + w] + src[k + w + 1]) * 0.25;
+            }
+        });
+        o
+    };
+    let (is, ps) = (down(i), down(p));
+    let ii: Vec<f32> = is.par_iter().map(|v| v * v).collect();
+    let ip: Vec<f32> = is.par_iter().zip(&ps).map(|(a, b)| a * b).collect();
+    let mut m: Vec<Vec<f32>> = vec![is, ps, ii, ip].into_par_iter().map(|b| box_blur(b, sw, sh, r)).collect();
+    let (mean_ip, mean_ii, mean_p, mean_i) = (m.pop().unwrap(), m.pop().unwrap(), m.pop().unwrap(), m.pop().unwrap());
+    let mut a = vec![0f32; sw * sh];
+    let mut b = vec![0f32; sw * sh];
+    a.par_iter_mut().zip(b.par_iter_mut()).enumerate().for_each(|(k, (a, b))| {
+        let var = mean_ii[k] - mean_i[k] * mean_i[k];
+        let cov = mean_ip[k] - mean_i[k] * mean_p[k];
+        *a = cov / (var + eps);
+        *b = mean_p[k] - *a * mean_i[k];
+    });
+    let mut ab: Vec<Vec<f32>> = vec![a, b].into_par_iter().map(|x| box_blur(x, sw, sh, r)).collect();
+    let (mb, ma) = (ab.pop().unwrap(), ab.pop().unwrap());
+    let mut q = vec![0f32; w * h];
+    q.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        let fy = ((y as f32 + 0.5) * 0.5 - 0.5).clamp(0.0, (sh - 1) as f32);
+        let (y0, wy) = (fy.floor() as usize, fy.fract());
+        let y1 = (y0 + 1).min(sh - 1);
+        for (x, o) in row.iter_mut().enumerate() {
+            let fx = ((x as f32 + 0.5) * 0.5 - 0.5).clamp(0.0, (sw - 1) as f32);
+            let (x0, wx) = (fx.floor() as usize, fx.fract());
+            let x1 = (x0 + 1).min(sw - 1);
+            let bl = |m: &[f32]| {
+                let t = m[y0 * sw + x0] * (1.0 - wx) + m[y0 * sw + x1] * wx;
+                let u = m[y1 * sw + x0] * (1.0 - wx) + m[y1 * sw + x1] * wx;
+                t * (1.0 - wy) + u * wy
+            };
+            *o = (bl(&ma) * i[y * w + x] + bl(&mb)).clamp(0.0, 1.0);
+        }
+    });
+    q
+}
+
+/// Média em caixa (2r+1)x(2r+1), bordas pela média do que existe. Linhas em paralelo; colunas via transposição.
+fn box_blur(b: Vec<f32>, w: usize, h: usize, r: usize) -> Vec<f32> {
+    let mut b = b;
+    box_rows(&mut b, w, r);
+    let mut t = transpose(&b, w, h);
+    box_rows(&mut t, h, r);
+    transpose(&t, h, w)
+}
+
+fn box_rows(b: &mut [f32], w: usize, r: usize) {
+    b.par_chunks_mut(w).for_each(|row| {
+        let mut pre = Vec::with_capacity(w + 1);
+        pre.push(0f32);
+        let mut acc = 0f32;
+        for v in row.iter() {
+            acc += *v;
+            pre.push(acc);
+        }
+        for (x, o) in row.iter_mut().enumerate() {
+            let (a, z) = (x.saturating_sub(r), (x + r + 1).min(w));
+            *o = (pre[z] - pre[a]) / (z - a) as f32;
+        }
+    });
+}
+
+fn transpose(src: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let mut out = vec![0f32; w * h];
+    out.par_chunks_mut(h).enumerate().for_each(|(x, col)| {
+        for (y, o) in col.iter_mut().enumerate() {
+            *o = src[y * w + x];
+        }
+    });
+    out
 }
 
 enum BgSrc {
@@ -599,56 +764,6 @@ enum BgSrc {
     Small,
 }
 
-fn box_h(s: &mut [u8], w: usize, _h: usize, r: usize) {
-    s.par_chunks_mut(w * 3).for_each(|row| {
-        let src = row.to_vec();
-        for c in 0..3 {
-            let mut acc: u32 = 0;
-            let n = (2 * r + 1) as u32;
-            let at = |x: isize| src[(x.clamp(0, w as isize - 1) as usize) * 3 + c] as u32;
-            for x in -(r as isize)..=(r as isize) {
-                acc += at(x);
-            }
-            for x in 0..w {
-                row[x * 3 + c] = (acc / n) as u8;
-                acc += at(x as isize + r as isize + 1);
-                acc -= at(x as isize - r as isize);
-            }
-        }
-    });
-}
-
-fn box_v(s: &mut [u8], w: usize, h: usize, r: usize) {
-    let src = s.to_vec();
-    let n = (2 * r + 1) as u32;
-    // por coluna; paralelo por faixas de colunas
-    let cols: Vec<Vec<u8>> = (0..w)
-        .into_par_iter()
-        .map(|x| {
-            let mut out = vec![0u8; h * 3];
-            for c in 0..3 {
-                let at = |y: isize| src[(y.clamp(0, h as isize - 1) as usize * w + x) * 3 + c] as u32;
-                let mut acc: u32 = 0;
-                for y in -(r as isize)..=(r as isize) {
-                    acc += at(y);
-                }
-                for y in 0..h {
-                    out[y * 3 + c] = (acc / n) as u8;
-                    acc += at(y as isize + r as isize + 1);
-                    acc -= at(y as isize - r as isize);
-                }
-            }
-            out
-        })
-        .collect();
-    for (x, col) in cols.iter().enumerate() {
-        for y in 0..h {
-            s[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&col[y * 3..y * 3 + 3]);
-        }
-    }
-}
-
-/// Imagem de fundo: cobre 1920x1080 (corta o que sobrar) e vira NV12.
 fn load_bg(path: &str) -> Option<Vec<u8>> {
     if path.is_empty() {
         return None;
@@ -693,6 +808,25 @@ mod tests {
         }
         assert!(s.ms() > 0.0, "a IA não rodou");
         eprintln!("IA: {:.1} ms por quadro", s.ms());
+    }
+
+    #[test]
+    fn guided_filter_snaps_edge_and_is_fast() {
+        // imagem: metade esquerda escura, direita clara; máscara borrada em volta da divisa
+        let (w, h) = (HW, HH);
+        let img: Vec<f32> = (0..w * h).map(|k| if k % w < w / 2 { 0.1 } else { 0.9 }).collect();
+        let p: Vec<f32> = (0..w * h).map(|k| (((k % w) as f32 - (w / 2) as f32) / 40.0 + 0.5).clamp(0.0, 1.0)).collect();
+        let mut q = fast_guided_filter(&img, &p, w, h, 4, 2e-3);
+        let t = std::time::Instant::now();
+        for _ in 0..20 {
+            q = fast_guided_filter(&img, &p, w, h, 4, 2e-3);
+        }
+        let ms = t.elapsed().as_secs_f32() * 1000.0 / 20.0;
+        let row = h / 2 * w;
+        // na divisa da imagem a máscara borrada sobe só 0,025 por pixel; a filtrada tem que dar um degrau
+        let (pj, qj) = (p[row + w / 2] - p[row + w / 2 - 1], q[row + w / 2] - q[row + w / 2 - 1]);
+        assert!(qj > 0.15 && qj > pj * 5.0, "degrau {qj} vs {pj}");
+        println!("filtro guiado {}x{}: {:.1} ms", w, h, ms);
     }
 
     #[test]

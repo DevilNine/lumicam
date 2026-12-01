@@ -1,16 +1,16 @@
 [package]
-name = "lente"
+name = "lumicam"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
 
 [[bin]]
-name = "Lente"
+name = "Lumicam"
 path = "src/main.rs"
 
 [dependencies]
-lente-proto = { path = "../proto" }
+lumicam-proto = { path = "../proto" }
 eframe = { version = "0.32", default-features = false, features = ["glow", "default_fonts"] }
 tray-icon = "0.21"
 openh264 = "0.9"
@@ -24,6 +24,7 @@ tract-onnx = "0.21"
 windows-sys = { version = "0.60", features = [
   "Win32_Foundation",
   "Win32_Security",
+  "Win32_Security_Authorization",
   "Win32_Security_Cryptography",
   "Win32_Storage_FileSystem",
   "Win32_System_IO",

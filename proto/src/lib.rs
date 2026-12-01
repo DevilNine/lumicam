@@ -1,4 +1,4 @@
-//! Protocolo entre o app do celular e o app do PC ("Lente").
+//! Protocolo entre o app do celular e o app do PC ("Lumicam").
 //!
 //! * Descoberta: o PC manda `PROBE` por UDP (broadcast, último IP conhecido e varredura da
 //!   sub-rede) para a porta `UDP_PORT`; o celular responde `REPLY_PREFIX` + JSON (`Announce`).
@@ -6,7 +6,7 @@
 //! * Primeira vez (pareamento): SPAKE2 usando o código de 6 dígitos que aparece na tela do
 //!   celular como senha. Ninguém na rede descobre a chave sem ver a tela, e cada tentativa
 //!   errada gasta um palpite só. As duas pontas confirmam a chave com HMAC e guardam
-//!   `chave = SHA256("lente-key" || K)` junto com o ID fixo do outro lado.
+//!   `chave = SHA256("lumicam-key" || K)` junto com o ID fixo do outro lado.
 //! * Depois: desafio HMAC-SHA256 nos dois sentidos com nonces novos; daí saem duas chaves de
 //!   sessão, e todo o tráfego (controle e vídeo) vai cifrado com ChaCha20-Poly1305.
 
@@ -22,8 +22,8 @@ use std::io::{self, Read, Write};
 pub const VERSION: u32 = 2;
 pub const TCP_PORT: u16 = 49400;
 pub const UDP_PORT: u16 = 49401;
-pub const PROBE: &[u8] = b"LENTE?2";
-pub const REPLY_PREFIX: &[u8] = b"LENTE!";
+pub const PROBE: &[u8] = b"LUMICAM?3";
+pub const REPLY_PREFIX: &[u8] = b"LUMICAM!";
 /// Maior quadro aceito (um quadro-chave 4K em bitrate alto cabe com folga).
 pub const MAX_FRAME: usize = 8 << 20;
 
@@ -163,7 +163,7 @@ pub mod pair {
         pub fn finish(self, other: &[u8]) -> Option<[u8; 32]> {
             let k = self.state.finish(other).ok()?;
             let mut h = Sha256::new();
-            h.update(b"lente-key");
+            h.update(b"lumicam-key");
             h.update(&k);
             Some(h.finalize().into())
         }

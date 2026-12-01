@@ -1,5 +1,5 @@
-//! Lente (PC): recebe o vídeo do app Android pelo Wi-Fi (ou pelo ADB, plano B), aplica os
-//! efeitos e entrega na câmera nativa do Windows "Lente Camera". Também manda o som do PC
+//! Lumicam (PC): recebe o vídeo do app Android pelo Wi-Fi (ou pelo ADB, plano B), aplica os
+//! efeitos e entrega na câmera nativa do Windows "Lumicam Camera". Também manda o som do PC
 //! para o celular tocar (celular como caixa de som).
 #![windows_subsystem = "windows"]
 
@@ -23,8 +23,8 @@ use std::time::Duration;
 
 /// Instância única e canal de comandos sem porta TCP: o Windows reserva faixas de portas
 /// (Hyper-V/WSL, mudam a cada reinício) e um bind recusado fazia o app achar que já estava aberto.
-const MUTEX_NAME: &str = r"Local\LenteInstance";
-const PIPE_NAME: &str = r"\\.\pipe\Lente";
+const MUTEX_NAME: &str = r"Local\LumicamInstance";
+const PIPE_NAME: &str = r"\\.\pipe\Lumicam";
 static LOG: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
 
 pub fn log(msg: &str) {
@@ -66,7 +66,7 @@ pub fn quit(sh: &Arc<core::Shared>) {
 fn message_box(text: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR};
     let w = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-    unsafe { MessageBoxW(std::ptr::null_mut(), w(text).as_ptr(), w("Lente").as_ptr(), MB_ICONERROR) };
+    unsafe { MessageBoxW(std::ptr::null_mut(), w(text).as_ptr(), w("Lumicam").as_ptr(), MB_ICONERROR) };
 }
 
 /// Comandos para a instância aberta (atalhos/scripts): mostrar, parear, codigo:NNNNNN,
@@ -217,8 +217,8 @@ fn main() {
     }
     let dir = config::dir();
     let _ = std::fs::create_dir_all(&dir);
-    let _ = LOG.set(Mutex::new(std::fs::File::create(dir.join("lente.log")).ok()));
-    log(concat!("Lente ", env!("CARGO_PKG_VERSION"), " iniciado"));
+    let _ = LOG.set(Mutex::new(std::fs::File::create(dir.join("lumicam.log")).ok()));
+    log(concat!("Lumicam ", env!("CARGO_PKG_VERSION"), " iniciado"));
 
     let cfg = config::AppConfig::load();
     i18n::set(&cfg.lang);

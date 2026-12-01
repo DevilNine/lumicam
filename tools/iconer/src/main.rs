@@ -1,7 +1,7 @@
 //! Desenha o ícone do app (vetorial) e grava:
-//!   pc/assets/icon.ico, pc/assets/icon.png (256)
+//!   desktop/assets/icon.ico, desktop/assets/icon.png (256)
 //!   android/res/mipmap-*/ic_launcher.png e android/res/drawable-*/ic_stat.png
-//! Uso: cargo run -p iconer --release   (a partir da pasta rust/)
+//! Uso: cargo run -p iconer --release   (a partir da raiz do repositório)
 use tiny_skia::*;
 
 fn rrect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Path {
@@ -41,95 +41,76 @@ fn solid(r: u8, g: u8, b: u8, a: u8) -> Paint<'static> {
     p
 }
 
-/// `silhouette`: só a forma em branco (ícone de notificação do Android)
+/// `silhouette`: só a forma em branco (ícone de notificação do Android).
+/// Desenho: anel de lente limão aberto no canto superior direito, com uma faísca na abertura
+/// (a luz entrando / "no ar") e uma pupila escura com um reflexo. Ver ICON.md.
 fn draw(size: u32, silhouette: bool, full_bleed: bool) -> Pixmap {
     let mut pm = Pixmap::new(size, size).unwrap();
     let s = size as f32;
     let t = Transform::identity();
     let u = |v: f32| v * s;
+    // ícones minúsculos precisam de traço proporcionalmente mais grosso para a abertura aparecer
+    let small = size <= 24;
 
     if !silhouette {
-        // fundo: grafite quente (mesma família da janela), degradê só de luz, de cima para baixo
-        let bg = if full_bleed { rrect(0.0, 0.0, s, s, 0.0) } else { rrect(u(0.04), u(0.04), u(0.92), u(0.92), u(0.22)) };
+        let bg = if full_bleed { rrect(0.0, 0.0, s, s, 0.0) } else { rrect(u(0.03), u(0.03), u(0.94), u(0.94), u(0.24)) };
         let mut p = Paint::default();
         p.anti_alias = true;
         p.shader = LinearGradient::new(
             Point::from_xy(0.0, 0.0),
             Point::from_xy(0.0, s),
-            vec![
-                GradientStop::new(0.0, Color::from_rgba8(62, 58, 52, 255)),
-                GradientStop::new(1.0, Color::from_rgba8(30, 28, 26, 255)),
-            ],
+            vec![GradientStop::new(0.0, Color::from_rgba8(28, 28, 32, 255)), GradientStop::new(1.0, Color::from_rgba8(14, 14, 16, 255))],
             SpreadMode::Pad,
             Transform::identity(),
         )
         .unwrap();
         pm.fill_path(&bg, &p, FillRule::Winding, t, None);
-        // brilho suave no topo
-        let mut gl = Paint::default();
-        gl.anti_alias = true;
-        gl.shader = RadialGradient::new(
-            Point::from_xy(u(0.3), u(0.15)),
-            Point::from_xy(u(0.3), u(0.15)),
-            u(0.75),
-            vec![
-                GradientStop::new(0.0, Color::from_rgba8(255, 255, 255, 22)),
-                GradientStop::new(1.0, Color::from_rgba8(255, 255, 255, 0)),
-            ],
-            SpreadMode::Pad,
-            Transform::identity(),
-        )
-        .unwrap();
-        pm.fill_path(&bg, &gl, FillRule::Winding, t, None);
+        if !full_bleed && size >= 48 {
+            // filete de luz no topo da placa
+            let mut edge = Stroke::default();
+            edge.width = u(0.008).max(1.0);
+            pm.stroke_path(&rrect(u(0.03), u(0.03), u(0.94), u(0.94), u(0.24)), &solid(255, 255, 255, 18), &edge, t, None);
+        }
     }
 
-    // proporções da arte dentro do ícone (o ícone adaptativo do Android recorta as bordas)
-    let k = if full_bleed { 0.78 } else { 1.0 };
-    let off = (1.0 - k) / 2.0;
-    let x = |v: f32| u(off + v * k);
+    let k = if full_bleed { 0.72 } else { 1.0 };
+    let (cx, cy) = (u(0.5), u(0.5));
+    let lime = if silhouette { solid(255, 255, 255, 255) } else { solid(198, 244, 50, 255) };
 
-    // corpo do celular
-    let white = if silhouette { solid(255, 255, 255, 255) } else { solid(242, 239, 234, 255) };
-    let body = rrect(x(0.27), x(0.17), u(0.40 * k), u(0.66 * k), u(0.075 * k));
-    pm.fill_path(&body, &white, FillRule::Winding, t, None);
+    // anel aberto: começa logo depois da faísca e dá a volta (ângulos em radianos, 0 = direita, sentido horário)
+    let r_ring = u(0.275 * k);
+    let mut ring = Stroke::default();
+    ring.width = u(if small { 0.13 } else { 0.095 } * k);
+    ring.line_cap = LineCap::Round;
+    let gap_mid = -std::f32::consts::FRAC_PI_4; // canto superior direito
+    let gap = if small { 1.15 } else { 0.98 };
+    pm.stroke_path(&arc(cx, cy, r_ring, gap_mid + gap / 2.0, gap_mid + std::f32::consts::TAU - gap / 2.0), &lime, &ring, t, None);
 
-    // lente
-    let (lx, ly) = (x(0.47), x(0.38));
+    // faísca na abertura, um pouco para fora do anel
+    let (sx, sy) = (cx + r_ring * gap_mid.cos(), cy + r_ring * gap_mid.sin());
+    pm.fill_path(&circle(sx, sy, u(if small { 0.068 } else { 0.05 } * k)), &lime, FillRule::Winding, t, None);
+
+    // pupila
+    let r_pupil = u(0.145 * k);
     if silhouette {
-        let mut hole = solid(0, 0, 0, 0);
-        hole.blend_mode = BlendMode::Clear;
-        pm.fill_path(&circle(lx, ly, u(0.11 * k)), &hole, FillRule::Winding, t, None);
-        pm.fill_path(&circle(lx, ly, u(0.06 * k)), &white, FillRule::Winding, t, None);
+        pm.fill_path(&circle(cx, cy, r_pupil * 0.62), &lime, FillRule::Winding, t, None);
     } else {
-        pm.fill_path(&circle(lx, ly, u(0.125 * k)), &solid(24, 23, 21, 255), FillRule::Winding, t, None);
-        let mut ring = Paint::default();
-        ring.anti_alias = true;
-        ring.shader = LinearGradient::new(
-            Point::from_xy(lx - u(0.08), ly - u(0.08)),
-            Point::from_xy(lx + u(0.08), ly + u(0.08)),
-            vec![
-                GradientStop::new(0.0, Color::from_rgba8(96, 150, 245, 255)),
-                GradientStop::new(1.0, Color::from_rgba8(47, 111, 235, 255)),
-            ],
+        let mut pp = Paint::default();
+        pp.anti_alias = true;
+        pp.shader = RadialGradient::new(
+            Point::from_xy(cx - r_pupil * 0.3, cy - r_pupil * 0.3),
+            Point::from_xy(cx, cy),
+            r_pupil,
+            vec![GradientStop::new(0.0, Color::from_rgba8(74, 86, 44, 255)), GradientStop::new(0.55, Color::from_rgba8(38, 42, 30, 255)), GradientStop::new(1.0, Color::from_rgba8(24, 26, 22, 255))],
             SpreadMode::Pad,
             Transform::identity(),
         )
         .unwrap();
-        pm.fill_path(&circle(lx, ly, u(0.085 * k)), &ring, FillRule::Winding, t, None);
-        pm.fill_path(&circle(lx, ly, u(0.05 * k)), &solid(12, 12, 11, 255), FillRule::Winding, t, None);
-        pm.fill_path(&circle(lx - u(0.022 * k), ly - u(0.022 * k), u(0.017 * k)), &solid(255, 255, 255, 220), FillRule::Winding, t, None);
-        // ponto "ao vivo"
-        pm.fill_path(&circle(x(0.47), x(0.70), u(0.035 * k)), &solid(255, 77, 77, 255), FillRule::Winding, t, None);
-    }
-
-    // ondas de transmissão saindo do celular
-    let mut stroke = Stroke::default();
-    stroke.width = u(0.045 * k);
-    stroke.line_cap = LineCap::Round;
-    let (cx, cy) = (x(0.62), x(0.30));
-    for (i, r) in [0.12f32, 0.21].iter().enumerate() {
-        let a = if silhouette { 255 } else { [230u8, 150][i] };
-        pm.stroke_path(&arc(cx, cy, u(r * k), -1.35, -0.05), &solid(242, 239, 234, a), &stroke, t, None);
+        pm.fill_path(&circle(cx, cy, r_pupil), &pp, FillRule::Winding, t, None);
+        if size >= 32 {
+            // um único reflexo, como vidro
+            pm.fill_path(&circle(cx - r_pupil * 0.36, cy - r_pupil * 0.36, r_pupil * 0.17), &solid(255, 255, 255, 235), FillRule::Winding, t, None);
+        }
     }
     pm
 }
@@ -154,10 +135,10 @@ fn write_ico(path: &str, sizes: &[u32]) {
 }
 
 fn main() {
-    std::fs::create_dir_all("pc/assets").unwrap();
-    write_ico("pc/assets/icon.ico", &[16, 20, 24, 32, 40, 48, 64, 128, 256]);
-    draw(256, false, false).save_png("pc/assets/icon.png").unwrap();
-    draw(32, false, false).save_png("pc/assets/tray.png").unwrap();
+    std::fs::create_dir_all("desktop/assets").unwrap();
+    write_ico("desktop/assets/icon.ico", &[16, 20, 24, 32, 40, 48, 64, 128, 256]);
+    draw(256, false, false).save_png("desktop/assets/icon.png").unwrap();
+    draw(32, false, false).save_png("desktop/assets/tray.png").unwrap();
     for (dir, px) in [("mdpi", 48), ("hdpi", 72), ("xhdpi", 96), ("xxhdpi", 144), ("xxxhdpi", 192)] {
         let d = format!("android/res/mipmap-{dir}");
         std::fs::create_dir_all(&d).unwrap();

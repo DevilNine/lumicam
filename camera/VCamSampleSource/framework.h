@@ -51,6 +51,6 @@
 #include "wintrace.h"
 
 #pragma comment(lib, "mfsensorgroup")
-// 640fe5bd-50bb-4472-bf71-cb2e8d19bfb9
+// 4f6cbaac-63c1-439f-b236-51972b5e4104
 extern GUID CLSID_VCam;
 

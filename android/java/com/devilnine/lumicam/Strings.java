@@ -1,4 +1,4 @@
-package com.devilnine.lente;
+package com.devilnine.lumicam;
 
 import android.content.Context;
 
@@ -14,7 +14,7 @@ final class Strings {
     }
 
     static {
-        s("app_name", "Lente", "Lente");
+        s("app_name", "Lumicam", "Lumicam");
         s("turn_off", "Desligar", "Turn off");
         s("notif_waiting", "Esperando o PC", "Waiting for the PC");
         s("notif_connected", "Conectado ao PC", "Connected to the PC");
@@ -23,7 +23,7 @@ final class Strings {
         s("notif_cam_audio", "Câmera no ar e tocando o som do PC", "Camera live and playing PC sound");
         s("st_starting", "Iniciando…", "Starting…");
         s("st_waiting", "Esperando o PC", "Waiting for the PC");
-        s("st_waiting_d", "Abra o Lente no PC, na mesma rede Wi-Fi. Ele acha este celular sozinho.", "Open Lente on your PC, on the same Wi-Fi. It finds this phone by itself.");
+        s("st_waiting_d", "Abra o Lumicam no PC, na mesma rede Wi-Fi. Ele acha este celular sozinho.", "Open Lumicam on your PC, on the same Wi-Fi. It finds this phone by itself.");
         s("st_connected", "Conectado", "Connected");
         s("st_idle_d", "%s\ncâmera e som desligados pelo PC", "%s\ncamera and sound off from the PC");
         s("st_live", "No ar", "Live");
@@ -34,11 +34,11 @@ final class Strings {
         s("chip_eco", "Som · economia", "Sound · saver");
         s("to_pc", "para %s", "to %s");
         s("code_title", "Código de pareamento", "Pairing code");
-        s("code_hint", "Digite este código no Lente do PC.", "Type this code into Lente on your PC.");
+        s("code_hint", "Digite este código no Lumicam do PC.", "Type this code into Lumicam on your PC.");
         s("paired_pcs", "PCs pareados", "Paired PCs");
         s("none", "nenhum", "none");
         s("ip", "IP na rede", "Network IP");
-        s("how", "Para parear: com este app aberto, clique em Parear no Lente do PC e digite o código que aparecer aqui.", "To pair: keep this app open, click Pair in Lente on your PC and type the code shown here.");
+        s("how", "Para parear: com este app aberto, clique em Parear no Lumicam do PC e digite o código que aparecer aqui.", "To pair: keep this app open, click Pair in Lumicam on your PC and type the code shown here.");
         s("dark", "Apagar a tela", "Turn screen dark");
         s("dark_hint", "Transmitindo. Toque para voltar.", "Streaming. Tap to come back.");
         s("battery_opt", "Permitir com a tela desligada", "Allow with the screen off");
@@ -48,7 +48,7 @@ final class Strings {
         s("forget_d", "Nenhum PC vai conseguir usar a câmera até parear de novo com um código novo.", "No PC can use the camera until it pairs again with a new code.");
         s("forget_yes", "Esquecer PCs", "Forget PCs");
         s("keep", "Manter", "Keep");
-        s("footer", "Lente %s · livre e de código aberto", "Lente %s · free and open source");
+        s("footer", "Lumicam %s · livre e de código aberto", "Lumicam %s · free and open source");
         s("secure", "Cifrado de ponta a ponta · nada passa pela internet", "End-to-end encrypted · nothing goes through the internet");
         s("err.camera_lost", "A câmera parou (outro app usou a câmera?).", "The camera stopped (did another app take it?).");
         s("err.camera_open", "Não consegui abrir a câmera.", "Couldn't open the camera.");

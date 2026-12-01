@@ -6,11 +6,11 @@ param([string]$Serial, [int]$Segundos = 300, [string]$Nome = 'teste', [string]$S
 $adb = "$env:USERPROFILE\scrcpy\adb.exe"
 New-Item -ItemType Directory -Force $Saida | Out-Null
 $ps = '/sys/class/power_supply/battery'
-$filtro = 'camera|lente|app_process|media|codec|surfaceflinger|system_server|adbd|wpa_supplicant'
+$filtro = 'camera|lumicam|app_process|media|codec|surfaceflinger|system_server|adbd|wpa_supplicant'
 
 function Ler-Cpu([bool]$StatPrimeiro) {
   # "TOTAL <jiffies ocupados> <jiffies totais>" + "pid nome utime+stime" de cada processo do filtro
-  $loop = "for p in /proc/[0-9]*; do n=`$(cat `$p/cmdline 2>/dev/null | tr '\0' ' ' | cut -c1-60); case `"`$n`" in *camera*|*lente*|*app_process*|*media*|*codec*|*surfaceflinger*|*system_server*|*adbd*|*wpa_supplicant*) echo `"P `$(cut -d' ' -f1 `$p/stat) `$(awk '{print `$14+`$15}' `$p/stat) `$n`";; esac; done"; $cmd = if ($StatPrimeiro) { "head -1 /proc/stat; $loop" } else { "$loop; head -1 /proc/stat" }
+  $loop = "for p in /proc/[0-9]*; do n=`$(cat `$p/cmdline 2>/dev/null | tr '\0' ' ' | cut -c1-60); case `"`$n`" in *camera*|*lumicam*|*app_process*|*media*|*codec*|*surfaceflinger*|*system_server*|*adbd*|*wpa_supplicant*) echo `"P `$(cut -d' ' -f1 `$p/stat) `$(awk '{print `$14+`$15}' `$p/stat) `$n`";; esac; done"; $cmd = if ($StatPrimeiro) { "head -1 /proc/stat; $loop" } else { "$loop; head -1 /proc/stat" }
   $r = & $adb -s $Serial shell $cmd
   $statLinha = ($r | Where-Object { $_ -like 'cpu *' } | Select-Object -First 1)
   $c = ($statLinha -split '\s+')[1..10] | ForEach-Object { [double]$_ }

@@ -1,5 +1,5 @@
 name: Feature request
-description: Suggest an idea for Lente
+description: Suggest an idea for Lumicam
 labels: [enhancement]
 body:
   - type: textarea

@@ -9,7 +9,7 @@
 use crate::audio::AudioMode;
 use crate::config::Mode;
 use crate::core::{Cmd, PairState, Phase, Shared, Status};
-use crate::fx::{Bg, Cutout, FxConfig, Preset};
+use crate::fx::{Bg, CutQuality, Cutout, FxConfig, Preset};
 use crate::i18n::{self, num, t, tf};
 use crate::video::{PREVIEW_H, PREVIEW_W};
 use eframe::egui::{
@@ -17,12 +17,12 @@ use eframe::egui::{
     Stroke, StrokeKind, TextEdit, TextureHandle, TextureOptions, Ui, ViewportCommand,
 };
 use egui_phosphor::regular as ic;
-use lente_proto::{CamInfo, LiveCfg};
+use lumicam_proto::{CamInfo, LiveCfg};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-pub const TITLE: &str = "Lente";
-pub const REPO: &str = "https://github.com/DevilNine/lente";
+pub const TITLE: &str = "Lumicam";
+pub const REPO: &str = "https://github.com/DevilNine/lumicam";
 
 // ---- cor: cada uma com um papel ----------------------------------------------------------------
 const BG: Color32 = Color32::from_rgb(12, 12, 14);
@@ -476,7 +476,7 @@ impl App {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = S3;
             ui.add(egui::Image::new((self.logo.id(), vec2(24.0, 24.0))));
-            ui.label(RichText::new("Lente").font(semi(16.0)).color(TEXT));
+            ui.label(RichText::new("Lumicam").font(semi(16.0)).color(TEXT));
             if !st.device_name.is_empty() {
                 let (r, _) = ui.allocate_exact_size(vec2(1.0, 20.0), Sense::hover());
                 ui.painter().vline(r.center().x, r.y_range(), Stroke::new(1.0_f32, LINE));
@@ -929,6 +929,13 @@ impl App {
                 self.set_fx(true, |c| c.cutout = cut);
             }
             hint(ui, if cut == Cutout::Ai { t("fx.cut_ai_tip") } else { t("fx.cut_chroma_tip") });
+            if cut == Cutout::Ai {
+                let mut q = fx.quality;
+                let q_opts = [(CutQuality::Fast, t("fx.q.Fast").to_string()), (CutQuality::High, t("fx.q.High").to_string())];
+                if row(ui, t("fx.quality"), Some(t("fx.quality_tip")), |ui| segmented(ui, "cutq", &mut q, &q_opts)) {
+                    self.set_fx(true, |c| c.quality = q);
+                }
+            }
             ui.add_space(S1);
             let mut fxm = fx.clone();
             let mut moved = false;
@@ -1327,14 +1334,14 @@ impl App {
         }
 
         section(ui, false, ic::INFO, t("app.about"));
-        ui.label(RichText::new(format!("Lente {}", env!("CARGO_PKG_VERSION"))).font(semi(T_BODY)));
+        ui.label(RichText::new(format!("Lumicam {}", env!("CARGO_PKG_VERSION"))).font(semi(T_BODY)));
         hint(ui, t("app.about_desc"));
         ui.horizontal(|ui| {
             if ui.add(quiet(with_icon(ic::GITHUB_LOGO, t("app.repo")))).clicked() {
                 let _ = std::process::Command::new("explorer.exe").arg(REPO).spawn();
             }
             let dir = crate::config::dir();
-            if ui.add(quiet(with_icon(ic::FOLDER_OPEN, t("app.log")))).on_hover_text(dir.join("lente.log").display().to_string()).clicked() {
+            if ui.add(quiet(with_icon(ic::FOLDER_OPEN, t("app.log")))).on_hover_text(dir.join("lumicam.log").display().to_string()).clicked() {
                 let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
             }
         });

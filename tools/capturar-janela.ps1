@@ -1,5 +1,5 @@
-﻿# Captura a janela do Lente num PNG (para conferir a interface).
-param([string]$Saida = "$env:TEMP\janela.png", [string]$Titulo = 'Lente')
+﻿# Captura a janela do Lumicam num PNG (para conferir a interface).
+param([string]$Saida = "$env:TEMP\janela.png", [string]$Titulo = 'Lumicam')
 Add-Type -AssemblyName System.Drawing
 Add-Type @'
 using System; using System.Runtime.InteropServices;

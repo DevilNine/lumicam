@@ -49,7 +49,7 @@ fn run(sh: Arc<Shared>) {
     let (w, h) = img.dimensions();
     let base = img.into_raw();
 
-    let status = MenuItem::new("Lente", false, None);
+    let status = MenuItem::new("Lumicam", false, None);
     let open = MenuItem::new(t("act.open"), true, None);
     let reconnect = MenuItem::new(t("act.reconnect"), true, None);
     let pause = MenuItem::new(t("act.pause"), true, None);
@@ -60,7 +60,7 @@ fn run(sh: Arc<Shared>) {
 
     let tray = match TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_tooltip("Lente")
+        .with_tooltip("Lumicam")
         .with_icon(icon_with_dot(&base, w, h, Some([251, 191, 36])))
         .with_menu_on_left_click(false)
         .build()

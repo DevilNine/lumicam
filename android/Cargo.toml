@@ -1,17 +1,17 @@
 [package]
-name = "lente-android"
+name = "lumicam-android"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
 
 [lib]
-name = "lente"
+name = "lumicam"
 crate-type = ["cdylib"]
 path = "src/lib.rs"
 
 [dependencies]
-lente-proto = { path = "../proto" }
+lumicam-proto = { path = "../proto" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 hex = "0.4"

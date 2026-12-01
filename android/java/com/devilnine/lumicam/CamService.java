@@ -1,4 +1,4 @@
-package com.devilnine.lente;
+package com.devilnine.lumicam;
 
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -20,7 +20,7 @@ import android.os.PowerManager;
  * processador e o Wi-Fi acordados SÓ enquanto a câmera está transmitindo.
  */
 public class CamService extends Service {
-    static final String STOP = "com.devilnine.lente.STOP";
+    static final String STOP = "com.devilnine.lumicam.STOP";
     static volatile boolean running;
     private static final String CH = "webcam";
     private PowerManager.WakeLock cpu;
@@ -97,13 +97,13 @@ public class CamService extends Service {
         boolean wantWifi = cam || (audio && !audioEco);
         if (wantCpu && cpu == null) {
             PowerManager pm = getSystemService(PowerManager.class);
-            cpu = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Lente:stream");
+            cpu = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Lumicam:stream");
             cpu.setReferenceCounted(false);
             cpu.acquire();
         } else if (!wantCpu && cpu != null) { cpu.release(); cpu = null; }
         if (wantWifi && wifi == null) {
             WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
-            wifi = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "Lente:stream");
+            wifi = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "Lumicam:stream");
             wifi.setReferenceCounted(false);
             wifi.acquire();
         } else if (!wantWifi && wifi != null) { wifi.release(); wifi = null; }

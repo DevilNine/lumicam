@@ -1,10 +1,10 @@
-﻿# Abre a câmera "Lente" do Windows como um app qualquer (ffmpeg/DirectShow), mede o FPS
+﻿# Abre a câmera "Lumicam" do Windows como um app qualquer (ffmpeg/DirectShow), mede o FPS
 # entregue e salva um quadro. Uso: testar-camera.ps1 [-Segundos 8] [-Quadro saida.png]
 param([int]$Segundos = 8, [string]$Quadro = "$env:TEMP\vcam_quadro.png")
 $log = "$env:TEMP\vcam_teste.txt"
 Start-Process ffmpeg -ArgumentList @('-hide_banner', '-list_devices', 'true', '-f', 'dshow', '-i', 'dummy') -NoNewWindow -Wait -RedirectStandardError $log
 $l = Get-Content $log -Encoding UTF8
-$i = ($l | Select-String 'Lente' | Select-Object -First 1).LineNumber
+$i = ($l | Select-String 'Lumicam' | Select-Object -First 1).LineNumber
 if (-not $i) { Write-Host 'camera nao encontrada'; exit 1 }
 $alt = ([regex]'"(@device[^"]+)"').Match($l[$i]).Groups[1].Value
 $args1 = @('-hide_banner', '-y', '-f', 'dshow', '-rtbufsize', '200M', '-t', "$Segundos", '-i', "`"video=$alt`"",

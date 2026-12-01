@@ -1,4 +1,4 @@
-package com.devilnine.lente;
+package com.devilnine.lumicam;
 
 import android.Manifest;
 import android.animation.ObjectAnimator;
@@ -36,7 +36,7 @@ import android.widget.TextView;
 import org.json.JSONObject;
 
 /**
- * Tela do Lente no celular. Mesmo sistema visual da janela do PC:
+ * Tela do Lumicam no celular. Mesmo sistema visual da janela do PC:
  * Geist, ícones Phosphor, régua de 4/8/12/16/24/32, grafite neutro e uma cor de ação (limão).
  * A tela é só um painel de estado: quem manda é o PC. O que importa aqui é o código de pareamento,
  * se a câmera e o som estão no ar e o botão de apagar a tela para economizar bateria.
@@ -224,7 +224,7 @@ public class MainActivity extends Activity {
         LinearLayout ht = new LinearLayout(this);
         ht.setOrientation(LinearLayout.VERTICAL);
         ht.setPadding(dp(12), 0, 0, 0);
-        ht.addView(text("Lente", 20, TEXT, semi));
+        ht.addView(text("Lumicam", 20, TEXT, semi));
         TextView model = text(android.os.Build.MODEL, 14, DIM, regular);
         model.setPadding(0, dp(4), 0, 0);
         ht.addView(model);

@@ -1,5 +1,5 @@
 //! Rede do modo Wi-Fi direto: descoberta por UDP, pareamento (SPAKE2) e autenticação.
-use lente_proto::*;
+use lumicam_proto::*;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
 
@@ -161,6 +161,8 @@ fn phone_err(code: &str) -> String {
     match code {
         "pairing_closed" => crate::i18n::t("pair.open_app").to_string(),
         "wrong_code" => crate::i18n::t("pair.wrong_code").to_string(),
+        "pairing_locked" => crate::i18n::t("pair.locked").to_string(),
+        "pairing_busy" => crate::i18n::t("pair.busy").to_string(),
         "not_paired" => crate::i18n::t("msg.forgotten").to_string(),
         c => c.to_string(),
     }

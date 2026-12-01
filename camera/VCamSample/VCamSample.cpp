@@ -4,8 +4,8 @@
 
 #define MAX_LOADSTRING 100
 
-// 640fe5bd-50bb-4472-bf71-cb2e8d19bfb9
-static GUID CLSID_VCam = { 0x640fe5bd,0x50bb,0x4472,{0xbf,0x71,0xcb,0x2e,0x8d,0x19,0xbf,0xb9} };
+// 4f6cbaac-63c1-439f-b236-51972b5e4104
+static GUID CLSID_VCam = { 0x4f6cbaac,0x63c1,0x439f,{0xb2,0x36,0x51,0x97,0x2b,0x5e,0x41,0x04} };
 
 HINSTANCE _instance;
 WCHAR _title[MAX_LOADSTRING];
@@ -25,9 +25,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 	UNREFERENCED_PARAMETER(hPrevInstance);
 	UNREFERENCED_PARAMETER(nCmdShow);
 	_instance = hInstance;
-	lstrcpyW(_title, L"Lente");
+	lstrcpyW(_title, L"Lumicam");
 
-	// argumentos: <PID do app Lente> [nome da camera]. Se o app morrer, a camera some junto.
+	// argumentos: <PID do app Lumicam> [nome da camera]. Se o app morrer, a camera some junto.
 	HANDLE parent = nullptr;
 	auto pid = (DWORD)_wtoi(lpCmdLine);
 	{
@@ -38,7 +38,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance, _In_opt_ HINSTANCE hPrevInstance
 	}
 	if (pid)
 		parent = OpenProcess(SYNCHRONIZE, FALSE, pid);
-	HANDLE stopEvent = CreateEventW(nullptr, TRUE, FALSE, L"Local\\LenteStop");
+	HANDLE stopEvent = CreateEventW(nullptr, TRUE, FALSE, L"Local\\LumicamStop");
 
 	int code = 1;
 	winrt::init_apartment();

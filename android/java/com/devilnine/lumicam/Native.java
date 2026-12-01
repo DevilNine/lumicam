@@ -1,8 +1,8 @@
-package com.devilnine.lente;
+package com.devilnine.lumicam;
 
-/** Ponte para a biblioteca Rust (liblente.so). Toda a lógica está lá. */
+/** Ponte para a biblioteca Rust (liblumicam.so). Toda a lógica está lá. */
 final class Native {
-    static { System.loadLibrary("lente"); }
+    static { System.loadLibrary("lumicam"); }
 
     static native void start(String filesDir, String deviceName);
     /** Próximo evento (streaming_on, streaming_off, connected, disconnected, pair_code, paired...) ou null. */

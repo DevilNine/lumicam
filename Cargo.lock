@@ -1725,7 +1725,7 @@ dependencies = [
 
 [[package]]
 name = "iconer"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "tiny-skia",
 ]
@@ -2052,56 +2052,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
-name = "lente"
-version = "2.0.0"
-dependencies = [
- "eframe",
- "egui-phosphor",
- "hex",
- "if-addrs",
- "image",
- "lente-proto",
- "openh264",
- "rayon",
- "rfd",
- "serde",
- "serde_json",
- "tract-onnx",
- "tray-icon",
- "wasapi",
- "windows-sys 0.60.2",
- "winresource",
-]
-
-[[package]]
-name = "lente-android"
-version = "2.0.0"
-dependencies = [
- "android_logger",
- "hex",
- "jni 0.21.1",
- "lente-proto",
- "libc",
- "log",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "lente-proto"
-version = "2.0.0"
-dependencies = [
- "chacha20poly1305",
- "hex",
- "hmac",
- "rand 0.8.8",
- "serde",
- "serde_json",
- "sha2",
- "spake2",
-]
-
-[[package]]
 name = "libappindicator"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2283,6 +2233,56 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "lumicam"
+version = "2.1.0"
+dependencies = [
+ "eframe",
+ "egui-phosphor",
+ "hex",
+ "if-addrs",
+ "image",
+ "lumicam-proto",
+ "openh264",
+ "rayon",
+ "rfd",
+ "serde",
+ "serde_json",
+ "tract-onnx",
+ "tray-icon",
+ "wasapi",
+ "windows-sys 0.60.2",
+ "winresource",
+]
+
+[[package]]
+name = "lumicam-android"
+version = "2.1.0"
+dependencies = [
+ "android_logger",
+ "hex",
+ "jni 0.21.1",
+ "libc",
+ "log",
+ "lumicam-proto",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "lumicam-proto"
+version = "2.1.0"
+dependencies = [
+ "chacha20poly1305",
+ "hex",
+ "hmac",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2",
+ "spake2",
+]
 
 [[package]]
 name = "maplit"

@@ -7,7 +7,7 @@ use crate::vcam::Host;
 use crate::video::VIn;
 use crate::i18n::{t, tf};
 use crate::{adb, log};
-use lente_proto::{CamInfo, Control, LiveCfg, Msg, Opener, Sealer, StreamCfg, VF_CONFIG, VF_KEY};
+use lumicam_proto::{CamInfo, Control, LiveCfg, Msg, Opener, Sealer, StreamCfg, VF_CONFIG, VF_KEY};
 use std::collections::VecDeque;
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -64,7 +64,7 @@ pub struct Status {
     pub msg: String,
     pub device_name: String,
     pub device_ip: String,
-    pub phone: Option<lente_proto::Status>,
+    pub phone: Option<lumicam_proto::Status>,
     pub cameras: Vec<CamInfo>,
     pub fps_in: f32,
     pub mbps: f32,

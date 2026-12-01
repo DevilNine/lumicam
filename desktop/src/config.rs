@@ -1,4 +1,4 @@
-//! Configuração em %APPDATA%\Lente\config.json. A chave do pareamento fica cifrada
+//! Configuração em %APPDATA%\Lumicam\config.json. A chave do pareamento fica cifrada
 //! com a DPAPI do Windows (só esta conta de usuário deste PC consegue abrir).
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -79,15 +79,24 @@ impl Default for AppConfig {
 
 pub fn dir() -> PathBuf {
     let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
-    PathBuf::from(base).join("Lente")
+    PathBuf::from(base).join("Lumicam")
 }
 
 impl AppConfig {
     pub fn load() -> AppConfig {
         let p = dir().join("config.json");
+        // o app se chamava Lente até a 2.0: traz a configuração antiga uma vez
+        if !p.exists() {
+            if let Some(old) = std::env::var_os("APPDATA").map(|b| PathBuf::from(b).join("Lente").join("config.json")) {
+                if old.exists() {
+                    let _ = std::fs::create_dir_all(dir());
+                    let _ = std::fs::copy(&old, &p);
+                }
+            }
+        }
         let mut c: AppConfig = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         if c.pc_id.is_empty() {
-            c.pc_id = lente_proto::random_hex(8);
+            c.pc_id = lumicam_proto::random_hex(8);
             c.save();
         }
         c

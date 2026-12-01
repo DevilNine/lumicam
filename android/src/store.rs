@@ -19,14 +19,14 @@ pub struct Store {
 
 impl Store {
     pub fn load(dir: &str) -> Store {
-        let path = PathBuf::from(dir).join("lente.json");
+        let path = PathBuf::from(dir).join("lumicam.json");
         let mut s: Store = std::fs::read(&path)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         s.path = path;
         if s.device_id.is_empty() {
-            s.device_id = lente_proto::random_hex(8);
+            s.device_id = lumicam_proto::random_hex(8);
             s.save();
         }
         s
@@ -42,7 +42,7 @@ impl Store {
     }
 
     pub fn key_for(&self, pc_id: &str) -> Option<[u8; 32]> {
-        self.pcs.iter().find(|p| p.id == pc_id).and_then(|p| lente_proto::key_from_hex(&p.key))
+        self.pcs.iter().find(|p| p.id == pc_id).and_then(|p| lumicam_proto::key_from_hex(&p.key))
     }
 
     pub fn add(&mut self, id: &str, name: &str, key: &[u8; 32]) {

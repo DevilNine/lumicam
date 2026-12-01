@@ -11,7 +11,7 @@
 //! os pacotes velhos são descartados até voltar ao alvo, em vez de tocar atrasado para sempre.
 #![allow(non_camel_case_types)]
 
-use lente_proto::AudioCfg;
+use lumicam_proto::AudioCfg;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 

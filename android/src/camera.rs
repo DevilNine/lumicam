@@ -3,7 +3,7 @@
 //! pela CPU: só os pacotes H.264 prontos chegam ao Rust.
 #![allow(non_camel_case_types, dead_code)]
 
-use lente_proto::{CamInfo, LiveCfg, StreamCfg, VF_CONFIG, VF_KEY};
+use lumicam_proto::{CamInfo, LiveCfg, StreamCfg, VF_CONFIG, VF_KEY};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};

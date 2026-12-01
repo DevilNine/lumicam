@@ -105,7 +105,7 @@ HRESULT FrameGenerator::CreateRenderTargetResources(UINT width, UINT height)
 // Layout da memÃ³ria (escrita pela ponte em Python):
 //   0: uint32 magic 'CMG1' | 4: uint32 largura | 8: uint32 altura | 16: uint64 seq
 //   64: NV12 (l*a*3/2) | depois: BGRA (l*a*4)
-#define SHM_NAME L"Global\\LenteCam"
+#define SHM_NAME L"Global\\LumicamFrames"
 #define SHM_HEADER 64
 #define SHM_MAGIC 0x31474D43
 
@@ -150,13 +150,15 @@ HRESULT FrameGenerator::Generate(IMFSample* sample, REFGUID format, IMFSample** 
 
 	const UINT w = _width, h = _height;
 	auto view = ShmView(w, h);
-	// ritmo: espera um quadro novo da ponte (no máximo ~34 ms), em vez de repetir o mesmo sem parar
+	// ritmo: espera um quadro novo da ponte por no máximo ~34 ms (medido no relógio, não em voltas:
+	// Sleep(2) dura ~15,6 ms no Windows, e 17 voltas davam ~4 FPS com a imagem parada)
 	if (view)
 	{
 		static ULONGLONG lastSeq = 0;
 		auto seqPtr = (volatile const ULONGLONG*)(view + 16);
-		for (int i = 0; i < 17 && *seqPtr == lastSeq; i++)
-			Sleep(2);
+		const ULONGLONG limit = GetTickCount64() + 34;
+		while (*seqPtr == lastSeq && GetTickCount64() < limit)
+			Sleep(1);
 		lastSeq = *seqPtr;
 	}
 	else
