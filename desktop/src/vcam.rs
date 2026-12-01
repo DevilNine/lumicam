@@ -1,0 +1,293 @@
+//! Câmera nativa do Windows 11 ("Lente Camera").
+//!
+//! O Windows 11 aceita câmeras virtuais de verdade (`MFCreateVirtualCamera`), sem driver e sem
+//! DirectShow: elas aparecem para todos os apps (Discord, Teams, OBS, navegador, app Câmera).
+//! A fonte de vídeo é uma DLL COM (`camera/`, adaptada do VCamSample, MIT) que roda dentro do
+//! serviço FrameServer e lê os quadros desta memória compartilhada; um processo pequeno
+//! (`LenteCamHost.exe`) cria a câmera e a remove quando o Lente fecha.
+//!
+//! Layout da memória: u32 magia @0 | u32 largura @4 | u32 altura @8 | u64 seq @16 | NV12 @64 | BGRA.
+//!
+//! Instalação: os dois binários vêm embutidos neste .exe. Na primeira vez o Lente se reabre como
+//! administrador (`--install-camera`), copia para `%ProgramFiles%\Lente` e registra a DLL.
+use std::os::windows::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Security::{InitializeSecurityDescriptor, SetSecurityDescriptorDacl, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR};
+use windows_sys::Win32::System::Memory::{CreateFileMappingW, MapViewOfFile, FILE_MAP_WRITE, PAGE_READWRITE};
+use windows_sys::Win32::System::Threading::{OpenEventW, SetEvent};
+
+pub const W: usize = 1920;
+pub const H: usize = 1080;
+const HDR: usize = 64;
+const NV12: usize = W * H * 3 / 2;
+const BGRA: usize = W * H * 4;
+const SIZE: usize = HDR + NV12 + BGRA;
+const MAGIC: u32 = 0x3147_4D43;
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// CLSID da fonte de vídeo (tem que bater com `camera/VCamSampleSource/dllmain.cpp`)
+pub const CLSID: &str = "{640fe5bd-50bb-4472-bf71-cb2e8d19bfb9}";
+pub const CAMERA_NAME: &str = "Lente Camera";
+
+const HOST_BIN: &[u8] = include_bytes!(concat!(env!("LENTE_CAMERA_DIR"), "/VCamSample.exe"));
+const DLL_BIN: &[u8] = include_bytes!(concat!(env!("LENTE_CAMERA_DIR"), "/VCamSampleSource.dll"));
+
+fn w(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn install_dir() -> PathBuf {
+    let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+    PathBuf::from(pf).join("Lente")
+}
+
+/// Nome do arquivo com um pedaço do hash: uma versão nova nunca precisa sobrescrever a DLL que o
+/// FrameServer ainda tem aberta.
+fn versioned(base: &str, ext: &str, bin: &[u8]) -> String {
+    let mut h: u32 = 0x811C_9DC5;
+    for b in bin {
+        h ^= *b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    format!("{base}-{h:08x}.{ext}")
+}
+
+fn host_path() -> PathBuf {
+    install_dir().join(versioned("LenteCamHost", "exe", HOST_BIN))
+}
+
+fn dll_path() -> PathBuf {
+    install_dir().join(versioned("LenteCamSource", "dll", DLL_BIN))
+}
+
+/// A DLL registrada no Windows é exatamente a que vem neste .exe?
+pub fn installed() -> bool {
+    let want = dll_path();
+    if !want.exists() || !host_path().exists() {
+        return false;
+    }
+    let out = Command::new("reg")
+        .args(["query", &format!(r"HKLM\SOFTWARE\Classes\CLSID\{CLSID}\InprocServer32"), "/ve"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    match out {
+        Ok(o) => String::from_utf8_lossy(&o.stdout).to_lowercase().contains(&want.display().to_string().to_lowercase()),
+        Err(_) => false,
+    }
+}
+
+/// Pede para o Windows abrir este .exe como administrador e instalar a câmera. Espera terminar.
+pub fn request_install() -> Result<(), String> {
+    run_elevated("--install-camera")?;
+    if installed() {
+        Ok(())
+    } else {
+        Err("a instalação da câmera não terminou (permissão negada?)".into())
+    }
+}
+
+#[allow(dead_code)]
+pub fn request_uninstall() -> Result<(), String> {
+    run_elevated("--uninstall-camera")
+}
+
+fn run_elevated(arg: &str) -> Result<(), String> {
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
+    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let (verb, file, params) = (w("runas"), w(&exe.display().to_string()), w(arg));
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.lpParameters = params.as_ptr();
+    info.nShow = 0;
+    unsafe {
+        if ShellExecuteExW(&mut info) == 0 || info.hProcess.is_null() {
+            return Err("o Windows não deixou abrir como administrador".into());
+        }
+        WaitForSingleObject(info.hProcess, INFINITE);
+        let mut code = 1u32;
+        GetExitCodeProcess(info.hProcess, &mut code);
+        CloseHandle(info.hProcess);
+        if code != 0 {
+            return Err(format!("instalador saiu com código {code}"));
+        }
+    }
+    Ok(())
+}
+
+/// Roda na cópia elevada: copia os binários e registra a DLL. Também apaga versões antigas
+/// que não estejam em uso.
+pub fn install_elevated() -> Result<(), String> {
+    let dir = install_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("criar {}: {e}", dir.display()))?;
+    let (host, dll) = (host_path(), dll_path());
+    if !host.exists() {
+        std::fs::write(&host, HOST_BIN).map_err(|e| format!("gravar {}: {e}", host.display()))?;
+    }
+    if !dll.exists() {
+        std::fs::write(&dll, DLL_BIN).map_err(|e| format!("gravar {}: {e}", dll.display()))?;
+    }
+    regsvr32(&dll, false)?;
+    // limpeza: versões antigas que não estão abertas
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            if (name.starts_with("LenteCamHost-") || name.starts_with("LenteCamSource-")) && p != host && p != dll {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn uninstall_elevated() -> Result<(), String> {
+    let dir = install_dir();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().map(|x| x == "dll").unwrap_or(false) {
+                let _ = regsvr32(&p, true);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+fn regsvr32(dll: &std::path::Path, unregister: bool) -> Result<(), String> {
+    let mut c = Command::new("regsvr32");
+    c.arg("/s");
+    if unregister {
+        c.arg("/u");
+    }
+    let st = c.arg(dll).creation_flags(CREATE_NO_WINDOW).status().map_err(|e| e.to_string())?;
+    if st.success() {
+        Ok(())
+    } else {
+        Err(format!("regsvr32 falhou ({st})"))
+    }
+}
+
+pub struct Shm {
+    base: *mut u8,
+    _h: HANDLE,
+    seq: u64,
+}
+unsafe impl Send for Shm {}
+
+impl Shm {
+    pub fn create() -> Result<Shm, String> {
+        unsafe {
+            // DACL nula: o serviço de câmera (LocalService) consegue abrir
+            let mut sd: SECURITY_DESCRIPTOR = std::mem::zeroed();
+            InitializeSecurityDescriptor(&mut sd as *mut _ as *mut _, 1);
+            SetSecurityDescriptorDacl(&mut sd as *mut _ as *mut _, 1, std::ptr::null(), 0);
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: &mut sd as *mut _ as *mut _,
+                bInheritHandle: 0,
+            };
+            let name = w("Global\\LenteCam");
+            let h = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, SIZE as u32, name.as_ptr());
+            if h.is_null() {
+                return Err(format!("memória da câmera: {}", std::io::Error::last_os_error()));
+            }
+            let view = MapViewOfFile(h, FILE_MAP_WRITE, 0, 0, SIZE);
+            if view.Value.is_null() {
+                CloseHandle(h);
+                return Err("não mapeei a memória da câmera".into());
+            }
+            let base = view.Value as *mut u8;
+            let hdr = base as *mut u32;
+            hdr.add(1).write_volatile(W as u32);
+            hdr.add(2).write_volatile(H as u32);
+            // quadro inicial preto
+            let s = std::slice::from_raw_parts_mut(base.add(HDR), NV12 + BGRA);
+            s[..W * H].fill(16);
+            s[W * H..NV12].fill(128);
+            for px in s[NV12..].chunks_exact_mut(4) {
+                px.copy_from_slice(&[0, 0, 0, 255]);
+            }
+            hdr.write_volatile(MAGIC);
+            Ok(Shm { base, _h: h, seq: 0 })
+        }
+    }
+
+    /// (NV12, BGRA) para escrever o próximo quadro.
+    pub fn buffers(&mut self) -> (&mut [u8], &mut [u8]) {
+        unsafe {
+            let s = std::slice::from_raw_parts_mut(self.base.add(HDR), NV12 + BGRA);
+            s.split_at_mut(NV12)
+        }
+    }
+
+    pub fn publish(&mut self) {
+        self.seq += 1;
+        unsafe { (self.base.add(16) as *mut u64).write_volatile(self.seq) };
+    }
+}
+
+/// O processo que cria/remove a câmera no Windows.
+pub struct Host {
+    child: Option<Child>,
+}
+
+impl Host {
+    pub fn new() -> Host {
+        Host { child: None }
+    }
+
+    pub fn ensure(&mut self) -> Result<(), String> {
+        if let Some(c) = self.child.as_mut() {
+            if c.try_wait().ok().flatten().is_none() {
+                return Ok(());
+            }
+        }
+        let host = host_path();
+        if !host.exists() {
+            return Err("not_installed".into());
+        }
+        let c = Command::new(&host)
+            // sem aspas: o host lê "<pid> <nome>" direto da linha de comando`n            .raw_arg(format!("{} {CAMERA_NAME}", std::process::id()))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("LenteCamHost: {e}"))?;
+        self.child = Some(c);
+        std::thread::sleep(Duration::from_millis(800));
+        if let Some(st) = self.child.as_mut().and_then(|c| c.try_wait().ok().flatten()) {
+            self.child = None;
+            return Err(format!("a câmera do Windows não subiu (código {st})"));
+        }
+        Ok(())
+    }
+
+    pub fn stop(&mut self) {
+        unsafe {
+            let name = w("Local\\LenteStop");
+            let ev = OpenEventW(0x0002, 0, name.as_ptr());
+            if !ev.is_null() {
+                SetEvent(ev);
+                CloseHandle(ev);
+            }
+        }
+        if let Some(mut c) = self.child.take() {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(3) {
+                if c.try_wait().ok().flatten().is_some() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = c.kill();
+        }
+    }
+}

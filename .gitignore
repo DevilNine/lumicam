@@ -1,0 +1,27 @@
+# Rust
+/target/
+
+# Android build output
+/android/build/
+
+# Windows camera (C++) build output and NuGet packages
+/camera/x64/
+/camera/packages/
+/camera/.vs/
+*.user
+
+# Signing keys and secrets: never commit
+*.jks
+*.keystore
+*.properties
+*.pem
+*.p12
+
+# Raw measurements (may contain personal data); curated numbers live in docs/
+/medicoes/
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

@@ -1,0 +1,266 @@
+//! Lente (PC): recebe o vídeo do app Android pelo Wi-Fi (ou pelo ADB, plano B), aplica os
+//! efeitos e entrega na câmera nativa do Windows "Lente Camera". Também manda o som do PC
+//! para o celular tocar (celular como caixa de som).
+#![windows_subsystem = "windows"]
+
+mod adb;
+mod audio;
+mod config;
+mod core;
+mod fx;
+mod i18n;
+mod net;
+mod tray;
+mod ui;
+mod vcam;
+mod video;
+
+use std::io::Write;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+/// Instância única e canal de comandos sem porta TCP: o Windows reserva faixas de portas
+/// (Hyper-V/WSL, mudam a cada reinício) e um bind recusado fazia o app achar que já estava aberto.
+const MUTEX_NAME: &str = r"Local\LenteInstance";
+const PIPE_NAME: &str = r"\\.\pipe\Lente";
+static LOG: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
+
+pub fn log(msg: &str) {
+    let line = format!("{} {msg}\n", now_hms());
+    if let Some(m) = LOG.get() {
+        if let Some(f) = m.lock().unwrap().as_mut() {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+}
+
+fn now_hms() -> String {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    // horário de Brasília (UTC-3), sem dependência extra
+    let s = (t as i64 - 3 * 3600).rem_euclid(86400);
+    format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+}
+
+/// Desligar: sempre fecha, mesmo se algo travar (cão de guarda de 4 s).
+pub fn quit(sh: &Arc<core::Shared>) {
+    if sh.quitting.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    log("saindo");
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(4));
+        std::process::exit(0);
+    });
+    let sh = sh.clone();
+    std::thread::spawn(move || {
+        sh.send(core::Cmd::Quit);
+        if let Ok(mut h) = sh.host.lock() {
+            h.stop();
+        }
+        std::process::exit(0);
+    });
+}
+
+fn message_box(text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR};
+    let w = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    unsafe { MessageBoxW(std::ptr::null_mut(), w(text).as_ptr(), w("Lente").as_ptr(), MB_ICONERROR) };
+}
+
+/// Comandos para a instância aberta (atalhos/scripts): mostrar, parear, codigo:NNNNNN,
+/// reconectar, pausar, ligar, trocar, sair.
+fn handle_local(sh: &Arc<core::Shared>, cmd: &str) {
+    log(&format!("comando local: {}", if cmd.contains(':') { "codigo:******" } else { cmd }));
+    match cmd {
+        "parear" | "pair" => {
+            let found = net::discover(None, None, Duration::from_millis(2500));
+            match found.into_iter().find(|f| f.ann.pairing) {
+                Some(f) => sh.send(core::Cmd::PairWith(f)),
+                None => log("parear: nenhum celular com o app aberto na tela"),
+            }
+        }
+        "reconectar" | "reconnect" => sh.send(core::Cmd::Reconnect),
+        "pausar" | "pause" => sh.send(core::Cmd::Enable(false)),
+        "ligar" | "resume" => sh.send(core::Cmd::Enable(true)),
+        "trocar" | "swap" => ui::swap_camera(sh),
+        "sair" | "quit" => quit(sh),
+        "esconder" | "hide" => {
+            if let Some(c) = sh.ctx.get() {
+                c.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(false));
+            }
+        }
+        "som" | "sound" => {
+            let on = !sh.cfg().audio_enabled;
+            sh.update_cfg(|c| c.audio_enabled = on);
+            sh.send(core::Cmd::AudioChanged);
+        }
+        c if c.starts_with("codigo:") || c.starts_with("code:") => {
+            let code = c.split_once(':').map(|x| x.1).unwrap_or_default();
+            sh.send(core::Cmd::PairCode(code.trim().to_string()))
+        }
+        _ => ui::show_window(sh),
+    }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// true = esta é a primeira cópia aberta nesta sessão do Windows.
+fn take_instance() -> bool {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    let name = wide(MUTEX_NAME);
+    // o handle fica aberto até o processo sair (é ele que marca "já aberto")
+    let h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    if h.is_null() {
+        return true; // sem mutex não dá para saber; melhor abrir do que sumir calado
+    }
+    unsafe { GetLastError() != ERROR_ALREADY_EXISTS }
+}
+
+/// Manda um comando para a instância aberta pelo pipe. Tenta por ~3 s
+/// (a outra cópia pode estar acabando de abrir e ainda sem pipe).
+fn send_local(cmd: &str) -> bool {
+    for _ in 0..30 {
+        match std::fs::OpenOptions::new().write(true).open(PIPE_NAME) {
+            Ok(mut f) => return f.write_all(cmd.as_bytes()).is_ok(),
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    false
+}
+
+/// Servidor do pipe: cada cliente escreve um comando curto e fecha.
+fn serve_local(sh: Arc<core::Shared>) {
+    use std::io::Read;
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_INBOUND;
+    use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT};
+    std::thread::spawn(move || {
+        let name = wide(PIPE_NAME);
+        loop {
+            // segurança padrão: só o próprio usuário (e admin/sistema) consegue escrever
+            let h = unsafe {
+                CreateNamedPipeW(
+                    name.as_ptr(),
+                    PIPE_ACCESS_INBOUND,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    PIPE_UNLIMITED_INSTANCES,
+                    0,
+                    256,
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            if h == INVALID_HANDLE_VALUE || h.is_null() {
+                log(&format!("pipe de comandos: erro {}", unsafe { GetLastError() }));
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+            let ok = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) } != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+            let f = unsafe { std::fs::File::from_raw_handle(h as _) };
+            if !ok {
+                continue;
+            }
+            let sh = sh.clone();
+            std::thread::spawn(move || {
+                let mut b = Vec::new();
+                let _ = f.take(64).read_to_end(&mut b);
+                let cmd = String::from_utf8_lossy(&b).trim().to_string();
+                if !cmd.is_empty() {
+                    handle_local(&sh, &cmd);
+                }
+            });
+        }
+    });
+}
+
+/// Mensagem de erro que veio do celular: "err.chave: detalhe" vira o texto traduzido.
+pub fn i18n_err(e: &str) -> String {
+    match e.split_once(':') {
+        Some((k, d)) if k.starts_with("err.") => format!("{} ({})", i18n::t(k), d.trim()),
+        _ if e.starts_with("err.") => i18n::t(e).to_string(),
+        _ => e.to_string(),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    // cópia aberta como administrador só para instalar/remover a câmera do Windows
+    if args.iter().any(|a| a == "--install-camera") {
+        std::process::exit(match vcam::install_elevated() {
+            Ok(()) => 0,
+            Err(e) => {
+                message_box(&e);
+                1
+            }
+        });
+    }
+    if args.iter().any(|a| a == "--uninstall-camera") {
+        let _ = vcam::uninstall_elevated();
+        return;
+    }
+    let remote = args.iter().position(|a| a == "--cmd").and_then(|i| args.get(i + 1)).cloned();
+    // --cmd: só repassa para a instância aberta
+    if let Some(cmd) = remote {
+        send_local(&cmd);
+        return;
+    }
+    // instância única: abrir de novo só mostra a janela que já está aberta
+    if !take_instance() {
+        send_local("mostrar");
+        return;
+    }
+    let dir = config::dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = LOG.set(Mutex::new(std::fs::File::create(dir.join("lente.log")).ok()));
+    log(concat!("Lente ", env!("CARGO_PKG_VERSION"), " iniciado"));
+
+    let cfg = config::AppConfig::load();
+    i18n::set(&cfg.lang);
+    let (tx, rx) = channel();
+    let sh = Arc::new(core::Shared::new(cfg, tx));
+
+    let shm = match vcam::Shm::create() {
+        Ok(s) => s,
+        Err(e) => {
+            message_box(&format!("Não consegui preparar a câmera virtual:\n{e}"));
+            return;
+        }
+    };
+    let vtx = video::spawn(sh.clone(), shm);
+    core::spawn(sh.clone(), rx, vtx);
+
+    // câmera nativa: sobe já (os apps enxergam a câmera mesmo antes do celular conectar)
+    // e é refeita sozinha se o VCamSample.exe cair
+    {
+        let sh = sh.clone();
+        std::thread::spawn(move || loop {
+            if sh.quitting.load(Ordering::SeqCst) {
+                return;
+            }
+            let r = sh.host.lock().unwrap().ensure();
+            let err = r.err().unwrap_or_default();
+            if !err.is_empty() && err != "not_installed" {
+                log(&err);
+            }
+            sh.set(|s| s.vcam_err = err);
+            std::thread::sleep(Duration::from_secs(5));
+        });
+    }
+
+    serve_local(sh.clone());
+    tray::spawn(sh.clone());
+
+    // --tray: começa escondido na bandeja (iniciar com o Windows, testes)
+    let hidden = args.iter().any(|a| a == "--tray");
+    if let Err(e) = ui::run(sh.clone(), hidden) {
+        log(&format!("janela: {e}"));
+    }
+    quit(&sh);
+    std::thread::sleep(Duration::from_secs(5));
+}

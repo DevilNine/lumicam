@@ -1,0 +1,305 @@
+//! Textos da interface em português e inglês. `t("chave")` devolve o texto no idioma atual;
+//! `tf("chave", &[...])` troca `{}` pelos valores, na ordem.
+//!
+//! O idioma vem da configuração ("auto" segue o Windows). Trocar de idioma vale na hora para a
+//! janela; mensagens de estado já mostradas mudam na próxima atualização.
+use std::sync::atomic::{AtomicU8, Ordering};
+
+static LANG: AtomicU8 = AtomicU8::new(0);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lang {
+    Pt,
+    En,
+}
+
+pub fn set(code: &str) {
+    let l = match code {
+        "pt" => Lang::Pt,
+        "en" => Lang::En,
+        _ => system(),
+    };
+    LANG.store(if l == Lang::Pt { 0 } else { 1 }, Ordering::Relaxed);
+}
+
+pub fn lang() -> Lang {
+    if LANG.load(Ordering::Relaxed) == 0 {
+        Lang::Pt
+    } else {
+        Lang::En
+    }
+}
+
+/// Português se o Windows estiver em português; inglês em qualquer outro idioma.
+pub fn system() -> Lang {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetUserDefaultUILanguage() -> u16;
+    }
+    let id = unsafe { GetUserDefaultUILanguage() };
+    if id & 0x3FF == 0x16 {
+        Lang::Pt
+    } else {
+        Lang::En
+    }
+}
+
+pub fn t(key: &str) -> &'static str {
+    let en = lang() == Lang::En;
+    for (k, pt, e) in STRINGS {
+        if *k == key {
+            return if en { e } else { pt };
+        }
+    }
+    // chave sem tradução: aparece a própria chave (fácil de achar no teste)
+    Box::leak(key.to_string().into_boxed_str())
+}
+
+pub fn tf(key: &str, args: &[&dyn std::fmt::Display]) -> String {
+    let mut s = t(key).to_string();
+    for a in args {
+        if let Some(i) = s.find("{}") {
+            s.replace_range(i..i + 2, &a.to_string());
+        }
+    }
+    s
+}
+
+/// Número com a vírgula ou o ponto do idioma.
+pub fn num(v: f32, casas: usize) -> String {
+    let s = format!("{v:.casas$}");
+    if lang() == Lang::Pt {
+        s.replace('.', ",")
+    } else {
+        s
+    }
+}
+
+const STRINGS: &[(&str, &str, &str)] = &[
+    // ---- estados -------------------------------------------------------------------------
+    ("phase.streaming", "Ao vivo", "Live"),
+    ("phase.connected", "Conectado", "Connected"),
+    ("phase.paused", "Pausado", "Paused"),
+    ("phase.not_paired", "Sem celular", "No phone"),
+    ("phase.retrying", "Reconectando", "Reconnecting"),
+    ("phase.searching", "Procurando", "Searching"),
+    ("phase.connecting", "Conectando", "Connecting"),
+    ("phase.starting", "Iniciando", "Starting"),
+    ("phase.stopped", "Parado", "Stopped"),
+    ("msg.paused", "Câmera e som pausados. O celular fica com a câmera desligada.", "Camera and sound paused. The phone keeps its camera off."),
+    ("msg.not_paired", "Nenhum celular pareado ainda. Abra o Lente no celular e clique em Parear.", "No phone paired yet. Open Lente on your phone and click Pair."),
+    ("msg.searching", "Procurando o {} na rede…", "Looking for {} on the network…"),
+    ("msg.not_found", "Celular não encontrado. O app Lente está aberto no celular, no mesmo Wi-Fi?", "Phone not found. Is the Lente app open on the phone, on the same Wi-Fi?"),
+    ("msg.connecting_ip", "Conectando em {}…", "Connecting to {}…"),
+    ("msg.forgotten", "O celular não reconhece mais este PC. Pareie de novo.", "The phone no longer trusts this PC. Pair again."),
+    ("msg.open_failed", "Não consegui abrir a conexão.", "Couldn't open the connection."),
+    ("msg.adb_missing", "Plano B indisponível: não achei o adb e o scrcpy-server.", "Fallback unavailable: adb and scrcpy-server not found."),
+    ("msg.adb_searching", "Procurando o celular pelo ADB (depuração por Wi-Fi)…", "Looking for the phone over ADB (wireless debugging)…"),
+    ("msg.adb_opening", "Abrindo a câmera pelo scrcpy…", "Opening the camera through scrcpy…"),
+    ("msg.cam_starting", "Conectado. Ligando a câmera do celular…", "Connected. Turning the phone camera on…"),
+    ("msg.audio_only", "Conectado. Câmera desligada; o som do PC toca no celular.", "Connected. Camera off; PC sound plays on the phone."),
+    ("msg.switching", "Trocando a câmera…", "Switching camera…"),
+    ("msg.link_lost", "A conexão com o celular caiu.", "The connection to the phone dropped."),
+    ("msg.no_answer", "O celular parou de responder (Wi-Fi caiu ou o app foi fechado).", "The phone stopped answering (Wi-Fi dropped or the app was closed)."),
+    ("msg.no_video", "O celular conectou mas não mandou imagem.", "The phone connected but sent no video."),
+    ("msg.talk_failed", "Falha ao falar com o celular.", "Couldn't talk to the phone."),
+    ("msg.retry_in", "Nova tentativa em {} s.", "Retrying in {} s."),
+    ("err.camera_lost", "A câmera do celular parou (outro app usou a câmera?).", "The phone camera stopped (did another app take it?)."),
+    ("err.camera_open", "O celular não conseguiu abrir a câmera.", "The phone couldn't open the camera."),
+    ("err.audio_open", "O celular não conseguiu abrir a saída de som.", "The phone couldn't open its audio output."),
+    // ---- pareamento -----------------------------------------------------------------------
+    ("pair.timeout", "O tempo para digitar o código acabou.", "Time to type the code ran out."),
+    ("pair.key_store", "Não consegui guardar a chave (DPAPI).", "Couldn't store the key (DPAPI)."),
+    ("pair.wrong_code", "Código errado. Confira o código na tela do celular.", "Wrong code. Check the code on the phone screen."),
+    ("pair.title", "Parear um celular", "Pair a phone"),
+    ("pair.how", "Abra o Lente no celular, no mesmo Wi-Fi. Ele aparece aqui embaixo.", "Open Lente on the phone, on the same Wi-Fi. It shows up below."),
+    ("pair.type_code", "Digite o código que apareceu no {}", "Type the code shown on {}"),
+    ("pair.confirm", "Confirmar", "Confirm"),
+    ("pair.code_hint", "O código tem 6 números", "The code has 6 digits"),
+    ("pair.asking", "Pedindo para parear com o {}…", "Asking {} to pair…"),
+    ("pair.checking", "Conferindo o código…", "Checking the code…"),
+    ("pair.done", "Pareado com o {}.", "Paired with {}."),
+    ("pair.done_hint", "Daqui em diante o PC acha o celular sozinho, mesmo se o IP mudar.", "From now on the PC finds the phone by itself, even if its IP changes."),
+    ("pair.retry_hint", "Tente de novo: o celular mostra um código novo a cada tentativa.", "Try again: the phone shows a new code on every attempt."),
+    ("pair.searching", "Procurando celulares na rede…", "Looking for phones on the network…"),
+    ("pair.none", "Nenhum celular encontrado.", "No phone found."),
+    ("pair.ready", "pronto para parear", "ready to pair"),
+    ("pair.open_app", "abra o app na tela do celular", "open the app on the phone screen"),
+    ("pair.button", "Parear", "Pair"),
+    ("pair.again", "Procurar de novo", "Search again"),
+    ("pair.phone", "Parear celular", "Pair phone"),
+    // ---- ações ----------------------------------------------------------------------------
+    ("act.cancel", "Cancelar", "Cancel"),
+    ("act.close", "Fechar", "Close"),
+    ("act.reconnect", "Reconectar agora", "Reconnect now"),
+    ("act.turn_on", "Ligar câmera", "Turn camera on"),
+    ("act.pause", "Pausar", "Pause"),
+    ("act.pause_tip", "Desliga a câmera e o som do celular até você ligar de novo", "Turns the phone camera and sound off until you turn them back on"),
+    ("act.resume", "Retomar", "Resume"),
+    ("act.hide", "Esconder", "Hide"),
+    ("act.hide_tip", "Vai para a bandeja; a câmera continua funcionando", "Goes to the tray; the camera keeps working"),
+    ("act.quit", "Sair", "Quit"),
+    ("act.quit_tip", "Desliga a câmera e fecha o Lente", "Turns the camera off and closes Lente"),
+    ("act.swap", "Trocar câmera", "Switch camera"),
+    ("act.open", "Abrir janela", "Open window"),
+    ("act.quit_tray", "Sair (desliga a câmera)", "Quit (turns the camera off)"),
+    // ---- abas ----------------------------------------------------------------------------
+    ("tab.camera", "Câmera", "Camera"),
+    ("tab.effects", "Efeitos", "Effects"),
+    ("tab.sound", "Som", "Sound"),
+    ("tab.phone", "Celular", "Phone"),
+    ("tab.app", "App", "App"),
+    // ---- câmera --------------------------------------------------------------------------
+    ("cam.lens", "Lente", "Lens"),
+    ("cam.back", "Traseira", "Back"),
+    ("cam.front", "Frontal", "Front"),
+    ("cam.external", "Externa", "External"),
+    ("cam.resolution", "Resolução", "Resolution"),
+    ("cam.fps", "Quadros/s", "Frame rate"),
+    ("cam.fps60_note", "Algumas câmeras anunciam 60 mas entregam 30.", "Some cameras advertise 60 but deliver 30."),
+    ("cam.quality", "Qualidade", "Quality"),
+    ("cam.quality_tip", "Menos Mb/s gasta menos bateria e Wi-Fi. De 6 a 10 já fica nítido em 1080p. Se a rede apertar, o Lente baixa sozinho e volta depois.", "Fewer Mb/s use less battery and Wi-Fi. 6 to 10 is already sharp at 1080p. If the network gets tight, Lente lowers it and recovers later."),
+    ("cam.controls", "Ajustes da lente", "Lens controls"),
+    ("cam.zoom", "Zoom", "Zoom"),
+    ("cam.exposure", "Exposição", "Exposure"),
+    ("cam.torch", "Lanterna", "Flashlight"),
+    ("cam.image", "Imagem", "Image"),
+    ("cam.rotate", "Girar", "Rotate"),
+    ("cam.mirror", "Espelhar", "Mirror"),
+    ("cam.pc_side", "Feito no PC: não gasta bateria do celular.", "Done on the PC: costs the phone no battery."),
+    ("cam.section", "Câmera", "Camera"),
+    ("cam.stream", "Transmissão", "Stream"),
+    // ---- efeitos --------------------------------------------------------------------------
+    ("fx.look", "Visual", "Look"),
+    ("fx.preset.Off", "Natural", "Natural"),
+    ("fx.preset.Enhance", "Realce", "Enhance"),
+    ("fx.preset.Warm", "Quente", "Warm"),
+    ("fx.preset.Cool", "Frio", "Cool"),
+    ("fx.preset.Vivid", "Vívido", "Vivid"),
+    ("fx.preset.Mono", "P&B", "Mono"),
+    ("fx.preset.Cinema", "Cinema", "Cinema"),
+    ("fx.preset.LowLight", "Pouca luz", "Low light"),
+    ("fx.preset.Custom", "Seu", "Custom"),
+    ("fx.brightness", "Brilho", "Brightness"),
+    ("fx.contrast", "Contraste", "Contrast"),
+    ("fx.saturation", "Saturação", "Saturation"),
+    ("fx.temperature", "Temperatura", "Temperature"),
+    ("fx.tint", "Tom", "Tint"),
+    ("fx.gamma", "Sombras", "Shadows"),
+    ("fx.sharpness", "Nitidez", "Sharpness"),
+    ("fx.custom_hint", "Mexer em qualquer controle cria o seu visual.", "Moving any slider makes it your own look."),
+    ("fx.reset", "Zerar", "Reset"),
+    ("fx.background", "Fundo", "Background"),
+    ("fx.bg.None", "Real", "Real"),
+    ("fx.bg.Blur", "Desfocar", "Blur"),
+    ("fx.bg.Image", "Imagem", "Image"),
+    ("fx.bg.Color", "Cor", "Color"),
+    ("fx.cutout", "Recorte", "Cutout"),
+    ("fx.cut.Ai", "IA", "AI"),
+    ("fx.cut.Chroma", "Tela verde", "Green screen"),
+    ("fx.cut_ai_tip", "A IA acha você em qualquer fundo (MediaPipe, roda no PC).", "AI finds you on any background (MediaPipe, runs on the PC)."),
+    ("fx.cut_chroma_tip", "Tira uma cor do fundo: use com tela verde ou azul.", "Removes one color: use with a green or blue screen."),
+    ("fx.blur", "Desfoque", "Blur"),
+    ("fx.edge", "Borda", "Edge"),
+    ("fx.edge_tip", "Mais alto = recorte mais justo em volta de você.", "Higher = tighter cutout around you."),
+    ("fx.key_color", "Cor da tela", "Screen color"),
+    ("fx.tolerance", "Tolerância", "Tolerance"),
+    ("fx.softness", "Suavidade", "Softness"),
+    ("fx.pick_image", "Escolher imagem…", "Choose image…"),
+    ("fx.no_image", "Nenhuma imagem escolhida", "No image chosen"),
+    ("fx.color", "Cor", "Color"),
+    ("fx.cost", "Efeitos: {} ms por quadro", "Effects: {} ms per frame"),
+    ("fx.ai_cost", "IA: {} ms", "AI: {} ms"),
+    ("fx.ai_error", "A IA do recorte não carregou: {}", "The cutout AI didn't load: {}"),
+    // ---- som ------------------------------------------------------------------------------
+    ("snd.title", "Celular como caixa de som", "Phone as a speaker"),
+    ("snd.desc", "O som do PC toca no celular, cifrado pelo Wi-Fi. Sem driver: o Lente grava o que está tocando na saída escolhida.", "PC sound plays on the phone, encrypted over Wi-Fi. No driver: Lente captures what's playing on the chosen output."),
+    ("snd.enable", "Tocar no celular", "Play on phone"),
+    ("snd.mode", "Modo", "Mode"),
+    ("snd.mode.Low", "Baixa latência", "Low latency"),
+    ("snd.mode.Eco", "Economia", "Battery saver"),
+    ("snd.low_tip", "~80 ms de atraso. Bom para vídeo e jogos.", "~80 ms delay. Good for video and games."),
+    ("snd.eco_tip", "~300 ms de atraso e bem menos bateria: o Wi-Fi do celular pode cochilar entre os pacotes. Bom para música e podcast.", "~300 ms delay and much less battery: the phone's Wi-Fi may doze between packets. Good for music and podcasts."),
+    ("snd.output", "Capturar de", "Capture from"),
+    ("snd.default", "Saída padrão do Windows", "Windows default output"),
+    ("snd.level", "Nível", "Level"),
+    ("snd.buffer", "No celular", "On phone"),
+    ("snd.silence", "Silêncio não trafega: sem som tocando, nada é enviado.", "Silence isn't sent: with nothing playing, nothing goes over the network."),
+    ("snd.tip_only_phone", "Para o som sair só no celular, escolha uma saída virtual como padrão do Windows (ex.: VB-CABLE) e capture dela.", "To hear sound only on the phone, make a virtual output the Windows default (e.g. VB-CABLE) and capture from it."),
+    ("snd.adb", "O som no celular precisa da conexão Wi-Fi direta (não funciona no modo ADB).", "Sound on the phone needs the direct Wi-Fi connection (not available in ADB mode)."),
+    ("snd.drops", "{} pacotes descartados para não atrasar", "{} packets dropped to avoid lag"),
+    // ---- celular --------------------------------------------------------------------------
+    ("ph.connection", "Conexão", "Connection"),
+    ("ph.wifi", "Wi-Fi direto", "Direct Wi-Fi"),
+    ("ph.adb", "ADB", "ADB"),
+    ("ph.conn_tip", "Wi-Fi direto: o app do celular manda o vídeo cifrado pela rede.\nADB: plano B pela depuração por Wi-Fi e o scrcpy.", "Direct Wi-Fi: the phone app sends encrypted video over the network.\nADB: fallback through wireless debugging and scrcpy."),
+    ("ph.adb_hint", "Plano B: usa a depuração por Wi-Fi e o scrcpy. Gasta mais bateria e não tem som.", "Fallback: uses wireless debugging and scrcpy. Uses more battery and has no sound."),
+    ("ph.last_ip", "Último IP {}", "Last IP {}"),
+    ("ph.forget", "Esquecer", "Forget"),
+    ("ph.forget_q", "Esquecer o {}?", "Forget {}?"),
+    ("ph.forget_desc", "O PC para de aceitar este celular. Para usar de novo, vai precisar de um código novo.", "This PC stops trusting the phone. You'll need a new code to use it again."),
+    ("ph.keep", "Manter", "Keep"),
+    ("ph.pair_other", "Parear outro", "Pair another"),
+    ("ph.none", "Nenhum celular pareado ainda.", "No phone paired yet."),
+    ("ph.health", "Saúde", "Health"),
+    ("ph.battery", "Bateria", "Battery"),
+    ("ph.temp", "Temperatura", "Temperature"),
+    ("ph.current", "Consumo", "Draw"),
+    ("ph.cpu", "CPU do app", "App CPU"),
+    ("ph.charging", "carregando", "charging"),
+    ("ph.low", "baixa", "low"),
+    ("ph.hot", "quente demais", "too hot"),
+    ("ph.warm", "esquentando", "warming up"),
+    ("ph.security", "Segurança", "Security"),
+    ("ph.security_desc", "Pareado por código de 6 dígitos (SPAKE2). Vídeo e som cifrados com ChaCha20-Poly1305, chaves novas a cada conexão. Nada passa pela internet.", "Paired with a 6-digit code (SPAKE2). Video and sound encrypted with ChaCha20-Poly1305, fresh keys every connection. Nothing goes through the internet."),
+    // ---- telemetria -----------------------------------------------------------------------
+    ("tel.fps", "Quadros/s", "FPS"),
+    ("tel.delay", "Atraso extra", "Extra delay"),
+    ("tel.delay_tip", "Quanto a rede está atrasando agora, comparado ao melhor momento dos últimos 10 s. Se subir, o Lente pula para a imagem mais nova em vez de acumular.", "How much the network is delaying right now, compared to the best moment of the last 10 s. If it grows, Lente jumps to the newest image instead of piling up."),
+    ("tel.rate", "Taxa", "Bitrate"),
+    ("tel.battery", "Bateria", "Battery"),
+    ("tel.temp", "Temperatura", "Temperature"),
+    ("tel.low", "baixo", "low"),
+    ("tel.adapting", "rede apertada", "network tight"),
+    ("tel.skipped", "{} quadros pulados para ficar em tempo real", "{} frames skipped to stay real-time"),
+    // ---- app --------------------------------------------------------------------------------
+    ("app.language", "Idioma", "Language"),
+    ("app.lang.auto", "Automático", "Automatic"),
+    ("app.wincam", "Câmera do Windows", "Windows camera"),
+    ("app.wincam_ok", "\"{}\" disponível nos apps", "\"{}\" available to apps"),
+    ("app.wincam_missing", "A câmera do Windows ainda não foi instalada.", "The Windows camera isn't installed yet."),
+    ("app.wincam_install", "Instalar câmera", "Install camera"),
+    ("app.wincam_install_tip", "Pede permissão de administrador uma vez para registrar a câmera no Windows 11.", "Asks for administrator permission once to register the camera with Windows 11."),
+    ("app.wincam_installing", "Instalando…", "Installing…"),
+    ("app.wincam_needs11", "Precisa do Windows 11.", "Requires Windows 11."),
+    ("app.log", "Abrir pasta do registro", "Open log folder"),
+    ("app.about", "Sobre", "About"),
+    ("app.about_desc", "Lente é livre e de código aberto (MIT).", "Lente is free and open source (MIT)."),
+    ("app.repo", "Código no GitHub", "Source on GitHub"),
+    ("app.commands", "Atalhos de linha de comando: Lente.exe --cmd mostrar|parear|reconectar|pausar|ligar|trocar|sair", "Command line: Lente.exe --cmd show|pair|reconnect|pause|resume|swap|quit"),
+    ("app.camera_err", "Não consegui preparar a câmera virtual:\n{}", "Couldn't prepare the virtual camera:\n{}"),
+    ("tray.tip", "Lente: {}", "Lente: {}"),
+    ("tray.streaming", "Ao vivo · {} FPS", "Live · {} FPS"),
+    ("tray.no_signal", "Sem sinal, reconectando…", "No signal, reconnecting…"),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for (k, _, _) in STRINGS {
+            assert!(seen.insert(*k), "chave repetida: {k}");
+        }
+    }
+
+    #[test]
+    fn format_args() {
+        set("en");
+        assert_eq!(tf("msg.searching", &[&"Pixel"]), "Looking for Pixel on the network…");
+        set("pt");
+        assert_eq!(num(1.5, 1), "1,5");
+    }
+}
