@@ -9,7 +9,6 @@
 AI background blur, chroma key and color filters run on the PC, so the phone only does what its hardware does best.
 
 [![Latest release](https://img.shields.io/github/v/release/DevilNine/lente?label=download&color=C6F432&labelColor=18181b)](https://github.com/DevilNine/lente/releases/latest)
-[![CI](https://github.com/DevilNine/lente/actions/workflows/ci.yml/badge.svg)](https://github.com/DevilNine/lente/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-C6F432?labelColor=18181b)](LICENSE)
 [![Made with Rust](https://img.shields.io/badge/made%20with-Rust-C6F432?labelColor=18181b&logo=rust&logoColor=white)](https://www.rust-lang.org)
 
