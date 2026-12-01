@@ -9,6 +9,7 @@
 Fundo desfocado por IA, chroma key e filtros de cor rodam no PC; o celular só faz o que o hardware dele faz melhor.
 
 [![Última versão](https://img.shields.io/github/v/release/DevilNine/lumicam?label=baixar&color=C6F432&labelColor=18181b)](https://github.com/DevilNine/lumicam/releases/latest)
+[![CI](https://github.com/DevilNine/lumicam/actions/workflows/ci.yml/badge.svg)](https://github.com/DevilNine/lumicam/actions/workflows/ci.yml)
 [![Licença: MIT](https://img.shields.io/badge/licen%C3%A7a-MIT-C6F432?labelColor=18181b)](LICENSE)
 [![Feito em Rust](https://img.shields.io/badge/feito%20em-Rust-C6F432?labelColor=18181b&logo=rust&logoColor=white)](https://www.rust-lang.org)
 
