@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Restore NuGet packages (camera)
+        run: nuget restore camera\VCamSample.sln
+
+      - name: Build Windows virtual camera (C++)
+        run: msbuild camera\VCamSample.sln /m /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v143
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test protocol and desktop app
+        run: cargo test --locked -p lente-proto -p lente
+
+      - name: Build Lente.exe
+        run: cargo build --locked --release -p lente
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Lente-exe
+          path: target/release/Lente.exe
