@@ -115,7 +115,19 @@ static const BYTE* ShmView(UINT w, UINT h)
 	static const BYTE* view = nullptr;
 	if (!view)
 	{
-		map = OpenFileMappingW(FILE_MAP_READ, FALSE, SHM_NAME);
+		// o app cria em Local\ (sem precisar de admin). Daqui (serviço FrameServer, sessão 0)
+		// a sessão do usuário é alcançada por Session\<n>\; Global\ fica para versões antigas.
+		map = OpenFileMappingW(FILE_MAP_READ, FALSE, L"Local\\LumicamFrames");
+		if (!map) map = OpenFileMappingW(FILE_MAP_READ, FALSE, SHM_NAME);
+		DWORD console = WTSGetActiveConsoleSessionId();
+		for (DWORD s = 0; !map && s <= 16; s++)
+		{
+			DWORD id = s == 0 ? console : s;
+			if (id == 0xFFFFFFFF || (s != 0 && id == console)) continue;
+			wchar_t name[64];
+			wsprintfW(name, L"Session\\%u\\LumicamFrames", id);
+			map = OpenFileMappingW(FILE_MAP_READ, FALSE, name);
+		}
 		if (!map)
 			return nullptr;
 		view = (const BYTE*)MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
