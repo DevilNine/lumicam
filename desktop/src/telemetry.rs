@@ -60,8 +60,7 @@ pub fn log_line(line: &str) {
     if !ON.load(Ordering::Relaxed) {
         return;
     }
-    let l = line.to_lowercase();
-    if !["erro", "falh", "error", "fail", "não consegui", "panic"].iter().any(|k| l.contains(k)) {
+    if !is_error(line) {
         return;
     }
     let clean = scrub(line, &PRIVATE.lock().unwrap());
@@ -70,6 +69,13 @@ pub fn log_line(line: &str) {
     while e.len() > 20 {
         e.pop_front();
     }
+}
+
+/// Linha de erro? As estatísticas de 10 s dizem "0 erros" e não contam.
+fn is_error(line: &str) -> bool {
+    let l = line.to_lowercase();
+    let l = l.replace(" 0 erros", "").replace(" 0 errors", "");
+    ["erro", "falh", "error", "fail", "não consegui", "panic"].iter().any(|k| l.contains(k))
 }
 
 /// Tira do texto: IPs, sequências longas de hex (chaves, ids), caminhos da pasta do usuário e
@@ -345,6 +351,17 @@ mod tests {
         // números comuns continuam
         let s = scrub("vídeo (10 s): 300 pacotes, 1920x1080, versão 2.1.3", &p);
         assert!(s.contains("300 pacotes") && s.contains("1920x1080") && s.contains("2.1.3"), "{s}");
+    }
+
+    #[test]
+    fn error_lines() {
+        assert!(!is_error("17:15:07 vídeo (10 s): 283 pacotes, 273 quadros, 10 vazios, 0 erros; decodificar 14.3 ms/pacote"));
+        assert!(is_error("17:15:07 vídeo (10 s): 283 pacotes, 273 quadros, 10 vazios, 3 erros; decodificar 14.3 ms/pacote"));
+        assert!(is_error("17:15:07 erro do decodificador: x"));
+        assert!(!is_error("17:17:04 conectado em 192.168.0.2 (moto g54 5G)"));
+        let p = vec!["moto g54 5G".to_string()];
+        let s = scrub("17:17:04 falha em 192.168.0.2 (moto g54 5G)", &p);
+        assert_eq!(s, "17:17:04 falha em <ip> (<oculto>)");
     }
 
     #[test]

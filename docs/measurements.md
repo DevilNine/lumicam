@@ -23,6 +23,17 @@ All numbers in the README come from real runs, not estimates. Setup:
 | CPU while streaming | `Get-Process Lumicam` processor time over 10 s, 1080p30, window hidden; 100% = one core | ~141% | ~34% |
 | CPU with the window closed by X | `WM_CLOSE` posted to the window, then processor time of the window thread (the first thread by start time) over 15 s, three times in a row | ~133% (the window loop never went back to sleep) | 0% (whole app 0.2–0.5%, phone not connected) |
 
+Re-run on Lumicam 2.1.4 (2026-12-05, phone at 1080p30 10 Mb/s over Wi-Fi). The PC was busy: another
+program was using ~8.5 cores and a screen recorder ~1 core, so decoding took longer than in the runs above.
+
+| Test | 2.1.4 |
+|---|---|
+| Image freezes over 150 ms in 150 s | 2 (1.3 s and 0.27 s); the log shows 0 frames dropped and 0 decode errors around them, so they did not come from the network or the decoder (a still scene also counts as a freeze for this tool) |
+| CPU while streaming, window hidden | 41% of one core over 60 s (35% in the video thread) |
+| CPU while streaming, window open with preview | 62% of one core over 30 s (window thread 10%) |
+| Network and decoding (log, every 10 s) | 300 of 300 frames, 0 dropped on the phone or the PC, extra delay 4–23 ms, decode 11–15 ms per packet |
+| Optional performance report | Turned on for 1 min: FPS 29.5 (worst 10 s 27.2), 0 freezes, CPU 62%; no IP, PC, user or phone name in the file |
+
 What changed: the app writes only NV12 and the camera DLL converts to RGB32 only when an app asks
 for it; 4 worker threads instead of one per core; video threads at above-normal priority; a hidden
 window builds no UI and is cloaked and minimized instead of hidden, so the eframe loop can sleep.
