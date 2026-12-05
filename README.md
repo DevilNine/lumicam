@@ -98,6 +98,7 @@ Command line for scripts and shortcuts: `Lumicam.exe --cmd show|hide|pair|reconn
 - Automatic discovery and reconnection, even when the phone's IP changes.
 - Delay control on both ends (see [Architecture](#architecture)).
 - Interface in English and Portuguese.
+- Updates itself: a window offers each new version, then downloads it, checks the SHA-256 and reopens.
 
 ## Measured, not promised
 
@@ -112,6 +113,9 @@ Measured on a Motorola Moto G54 (MediaTek Dimensity 7020) and a Windows 11 PC on
 | Windows camera seen by other apps | **~57 FPS**: 567 frames in 10 s read by `ffmpeg` (DirectShow), phone at 1080p60 |
 | Sound, low-latency mode | 48,000 samples/s played; queue drops from 239 to ~95 ms within 2 s |
 | Sound, battery-saver mode | 48,000 samples/s played; queue holds at ~310–350 ms, as designed |
+| Image freezes over 150 ms seen by an app (150 s, 1080p30) | **2** (worst 0.19 s), down from 16 (worst 1.5 s) before 2.1.3 |
+| PC app CPU while streaming 1080p30 | **~34%** of one core, down from ~141% before 2.1.3 |
+| PC app CPU with the window closed (X) or in the tray | **under 1%** of one core, down from ~133% before 2.1.3 |
 | Phone battery, screen off | idle ~230 mA · sound only ~305–340 mA · camera 1080p60 ~865 mA |
 
 How it was measured: [`docs/measurements.md`](docs/measurements.md).
@@ -145,7 +149,12 @@ If you want all of that in one app, use it. Lumicam is narrower on purpose: it o
   for 1 minute after 5 wrong codes. It also refuses more than 8 connections at once.
 - **On the PC** the pairing key is encrypted with Windows DPAPI, and the shared memory that carries the camera
   frames can only be opened by you, administrators and the Windows camera service (not by other users of the PC).
-- **No cloud, no account, no telemetry.** Lumicam never talks to the internet.
+- **No cloud, no account.** Video and sound never leave your network. The only internet access is the
+  update check: the PC app asks GitHub for the latest release when it opens and every 6 hours (you can turn it
+  off in *App*), and an update is installed only if its SHA-256 matches the release's `SHA256SUMS.txt`.
+- **Performance report, off by default.** If you turn it on, Lumicam keeps FPS, freezes, decode time, CPU use and
+  error lines on your PC only, without images, IPs, PC, user or phone names, keys or identifiers. It leaves the PC
+  only if you click *Send via GitHub*, which opens a pre-filled issue you can read before sending.
 
 See [SECURITY.md](SECURITY.md) to report a vulnerability.
 

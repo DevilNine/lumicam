@@ -15,6 +15,18 @@ All numbers in the README come from real runs, not estimates. Setup:
 | Recovery from a stall | `Lumicam.exe` frozen for 3 s with `NtSuspendProcess` | 2,709 ms extra delay right after, 16 ms 10 s later; the phone cut the bitrate from 10 to 2.5 Mb/s and raised it back |
 | Windows camera | `tools/testar-camera.ps1`: `ffmpeg` opens **Lumicam Camera** through DirectShow like any app | 567 frames in 10 s (~57 FPS) with the phone at 1080p60; ~21 FPS of the still image while paused |
 
+### Lumicam 2.1.3: freezes and CPU
+
+| Test | How | Before (2.1.2) | 2.1.3 |
+|---|---|---|---|
+| Image freezes | `tools/detectar-congelamento.ps1 -Segundos 150`: `ffmpeg` reads **Lumicam Camera** like any app and lists every gap over 150 ms between frames that changed (phone at 1080p30) | 16 freezes, worst 1.5 s | 2 freezes, worst 0.19 s |
+| CPU while streaming | `Get-Process Lumicam` processor time over 10 s, 1080p30, window hidden; 100% = one core | ~141% | ~34% |
+| CPU with the window closed by X | `WM_CLOSE` posted to the window, then processor time of the window thread (the first thread by start time) over 15 s, three times in a row | ~133% (the window loop never went back to sleep) | 0% (whole app 0.2–0.5%, phone not connected) |
+
+What changed: the app writes only NV12 and the camera DLL converts to RGB32 only when an app asks
+for it; 4 worker threads instead of one per core; video threads at above-normal priority; a hidden
+window builds no UI and is cloaked and minimized instead of hidden, so the eframe loop can sleep.
+
 ## Sound
 
 The phone logs its AAudio stats every 2 s (frames written and played, queue size, drops).

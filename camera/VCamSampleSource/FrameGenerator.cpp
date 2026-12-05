@@ -102,9 +102,9 @@ HRESULT FrameGenerator::CreateRenderTargetResources(UINT width, UINT height)
 	return S_OK;
 }
 
-// Layout da memÃ³ria (escrita pela ponte em Python):
+// Layout da memória (escrita pelo Lumicam):
 //   0: uint32 magic 'CMG1' | 4: uint32 largura | 8: uint32 altura | 16: uint64 seq
-//   64: NV12 (l*a*3/2) | depois: BGRA (l*a*4)
+//   64: NV12 (l*a*3/2) | depois: espaço do BGRA antigo (não usado: o RGB32 é feito aqui)
 #define SHM_NAME L"Global\\LumicamFrames"
 #define SHM_HEADER 64
 #define SHM_MAGIC 0x31474D43
@@ -194,11 +194,35 @@ HRESULT FrameGenerator::Generate(IMFSample* sample, REFGUID format, IMFSample** 
 	}
 	else
 	{
-		const BYTE* src = view ? view + SHM_HEADER + (SIZE_T)w * h * 3 / 2 : nullptr;
+		// RGB32: convertido aqui, do NV12, só quando algum app pede este formato (Zoom, Teams,
+		// Discord e navegadores pedem NV12). O Lumicam não gasta CPU com BGRA à toa.
+		const BYTE* yp = view ? view + SHM_HEADER : nullptr;
+		const BYTE* uvp = yp ? yp + (SIZE_T)w * h : nullptr;
 		for (UINT y = 0; y < h; y++)
 		{
-			if (src) CopyMemory(scanline + (LONG)y * pitch, src + (SIZE_T)y * w * 4, (SIZE_T)w * 4);
-			else ZeroMemory(scanline + (LONG)y * pitch, (SIZE_T)w * 4);
+			UINT* row = (UINT*)(scanline + (LONG)y * pitch);
+			if (!yp)
+			{
+				for (UINT x = 0; x < w; x++) row[x] = 0xFF000000;
+				continue;
+			}
+			const BYTE* yr = yp + (SIZE_T)y * w;
+			const BYTE* cr = uvp + (SIZE_T)(y / 2) * w;
+			for (UINT x = 0; x < w; x += 2)
+			{
+				// BT.601 faixa limitada, igual ao resto do Lumicam
+				int d = cr[x] - 128, e = cr[x + 1] - 128;
+				int rv = 409 * e + 128, gv = -100 * d - 208 * e + 128, bv = 516 * d + 128;
+				for (UINT k = 0; k < 2; k++)
+				{
+					int c = (yr[x + k] - 16) * 298;
+					int r = (c + rv) >> 8, g = (c + gv) >> 8, bl = (c + bv) >> 8;
+					r = r < 0 ? 0 : r > 255 ? 255 : r;
+					g = g < 0 ? 0 : g > 255 ? 255 : g;
+					bl = bl < 0 ? 0 : bl > 255 ? 255 : bl;
+					row[x + k] = 0xFF000000u | ((UINT)r << 16) | ((UINT)g << 8) | (UINT)bl;
+				}
+			}
 		}
 	}
 	buffer2D->Unlock2D();

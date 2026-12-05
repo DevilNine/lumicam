@@ -3,7 +3,7 @@
 //! (desfocado, imagem ou cor), com o recorte da pessoa por IA ou por chroma key.
 //!
 //! Tudo roda no NV12 1920x1080 que já vai para a câmera do Windows, em paralelo por linhas;
-//! o BGRA é refeito do NV12 no fim. Sem efeito ligado, nada disso roda (custo zero).
+//! tudo no NV12. Sem efeito ligado, nada disso roda (custo zero).
 //!
 //! Recorte por IA: MediaPipe Selfie Segmentation (paisagem, 256x144, Apache-2.0) rodando no
 //! `tract` (ONNX em Rust puro) numa thread própria. A máscara chega com até um quadro de
@@ -188,7 +188,8 @@ pub fn yuv_to_rgb(y: u8, u: u8, v: u8) -> (u8, u8, u8) {
     (r.clamp(0, 255) as u8, g.clamp(0, 255) as u8, b.clamp(0, 255) as u8)
 }
 
-/// Refaz o BGRA a partir do NV12 (depois dos efeitos).
+/// NV12 -> BGRA na mesma conta da DLL da câmera (usado nos testes para conferir as cores).
+#[cfg(test)]
 pub fn nv12_to_bgra(nv12: &[u8], bgra: &mut [u8]) {
     let (yp, uv) = nv12.split_at(W * H);
     bgra.par_chunks_mut(W * 4).enumerate().for_each(|(y, row)| {
@@ -401,8 +402,9 @@ impl Fx {
         Fx { luts: None, scratch: Vec::new(), seg: None, bg_img: None, small: Vec::new(), stats }
     }
 
-    /// Aplica os efeitos no NV12 (in-place) e refaz o BGRA. Devolve false se não havia nada a fazer.
-    pub fn apply(&mut self, cfg: &FxConfig, nv12: &mut [u8], bgra: &mut [u8]) -> bool {
+    /// Aplica os efeitos no NV12 (in-place).
+    /// Devolve false se não havia nada a fazer.
+    pub fn apply(&mut self, cfg: &FxConfig, nv12: &mut [u8]) -> bool {
         if !cfg.active() {
             // sem efeito: solta a IA (memória e thread) até alguém ligar de novo
             self.seg = None;
@@ -432,7 +434,6 @@ impl Fx {
         } else {
             self.seg = None;
         }
-        nv12_to_bgra(nv12, bgra);
         self.stats.us.store(t.elapsed().as_micros() as u32, Ordering::Relaxed);
         true
     }

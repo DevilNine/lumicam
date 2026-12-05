@@ -21,6 +21,6 @@ Only the latest release gets security fixes.
 - **Traffic:** all control messages, video and audio are encrypted with ChaCha20-Poly1305.
 - **Storage:** on the PC, the pairing key is encrypted with Windows DPAPI (only your Windows
   account on that PC can read it).
-- **No cloud, no account, no telemetry.** Nothing leaves your local network.
+- **No cloud, no account.** Video, sound and keys never leave your local network. The PC app only asks GitHub for the latest release (update check, can be turned off) and installs an update only if its SHA-256 matches the release. The optional performance report stays on the PC unless you send it yourself.
 
 Out of scope: an attacker who already controls the phone or the PC.

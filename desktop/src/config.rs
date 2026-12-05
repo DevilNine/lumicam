@@ -47,6 +47,10 @@ pub struct AppConfig {
     pub fx: crate::fx::FxConfig,
     /// "auto", "pt" ou "en"
     pub lang: String,
+    /// procurar versão nova no GitHub ao abrir e a cada 6 h
+    pub update_check: bool,
+    /// relatório de desempenho local (desligado até o usuário ligar)
+    pub telemetry: bool,
 }
 
 impl Default for AppConfig {
@@ -73,6 +77,8 @@ impl Default for AppConfig {
             audio_device: String::new(),
             fx: Default::default(),
             lang: "auto".into(),
+            update_check: true,
+            telemetry: false,
         }
     }
 }

@@ -98,6 +98,7 @@ Linha de comando para atalhos e scripts: `Lumicam.exe --cmd mostrar|esconder|par
 - Descoberta e reconexão automáticas, mesmo quando o IP do celular muda.
 - Controle de atraso nas duas pontas (veja [Arquitetura](#arquitetura)).
 - Interface em português e inglês.
+- Atualiza sozinho: uma janela oferece cada versão nova, baixa, confere o SHA-256 e reabre.
 
 ## Medido, não prometido
 
@@ -112,6 +113,9 @@ Medido num Motorola Moto G54 (MediaTek Dimensity 7020) e num PC com Windows 11 n
 | Câmera do Windows vista por outros programas | **~57 FPS**: 567 quadros em 10 s lidos pelo `ffmpeg` (DirectShow), celular em 1080p60 |
 | Som, modo baixa latência | 48.000 amostras/s tocadas; fila cai de 239 para ~95 ms em 2 s |
 | Som, modo economia | 48.000 amostras/s tocadas; fila fica em ~310–350 ms, como previsto |
+| Congelamentos acima de 150 ms vistos por um app (150 s, 1080p30) | **2** (pior 0,19 s); antes da 2.1.3 eram 16 (pior 1,5 s) |
+| CPU do app no PC transmitindo 1080p30 | **~34%** de um núcleo; antes da 2.1.3, ~141% |
+| CPU do app no PC com a janela fechada (X) ou na bandeja | **menos de 1%** de um núcleo; antes da 2.1.3, ~133% |
 | Bateria do celular, tela apagada | parado ~230 mA · só som ~305–340 mA · câmera 1080p60 ~865 mA |
 
 Como foi medido: [`docs/measurements.md`](docs/measurements.md).
@@ -145,7 +149,13 @@ Se você quer tudo isso num app só, use ele. O Lumicam é mais estreito de prop
   trava o pareamento por 1 minuto depois de 5 erros. Ele também recusa mais de 8 conexões ao mesmo tempo.
 - **No PC** a chave do pareamento fica cifrada com a DPAPI do Windows, e a memória compartilhada que leva os quadros
   da câmera só abre para você, para administradores e para o serviço de câmera do Windows (outros usuários do PC não).
-- **Sem nuvem, sem conta, sem telemetria.** O Lumicam nunca fala com a internet.
+- **Sem nuvem, sem conta.** Vídeo e som nunca saem da sua rede. O único acesso à internet é a busca de
+  atualização: o app do PC pergunta ao GitHub pela última versão ao abrir e a cada 6 horas (dá para desligar
+  na aba *App*), e só instala se o SHA-256 bater com o `SHA256SUMS.txt` da versão.
+- **Relatório de desempenho, desligado por padrão.** Se você ligar, o Lumicam guarda só no seu PC FPS,
+  congelamentos, tempo de decodificação, uso de CPU e linhas de erro, sem imagem, IP, nome do PC, do usuário
+  ou do celular, chave ou identificador. Só sai do PC se você clicar em *Enviar pelo GitHub*, que abre uma
+  issue já preenchida para você ler antes de mandar.
 
 Para relatar uma falha de segurança, veja o [SECURITY.md](SECURITY.md).
 

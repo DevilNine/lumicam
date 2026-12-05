@@ -6,7 +6,8 @@
 //! serviço FrameServer e lê os quadros desta memória compartilhada; um processo pequeno
 //! (`LumicamHost.exe`) cria a câmera e a remove quando o Lumicam fecha.
 //!
-//! Layout da memória: u32 magia @0 | u32 largura @4 | u32 altura @8 | u64 seq @16 | NV12 @64 | BGRA.
+//! Layout da memória: u32 magia @0 | u32 largura @4 | u32 altura @8 | u64 seq @16 | NV12 @64.
+//! Só NV12: quando um app pede RGB32, a própria DLL converte (no serviço de câmera, só nesse caso).
 //!
 //! Instalação: os dois binários vêm embutidos neste .exe. Na primeira vez o Lumicam se reabre como
 //! administrador (`--install-camera`), copia para `%ProgramFiles%\Lumicam` e registra a DLL.
@@ -23,8 +24,7 @@ pub const W: usize = 1920;
 pub const H: usize = 1080;
 const HDR: usize = 64;
 const NV12: usize = W * H * 3 / 2;
-const BGRA: usize = W * H * 4;
-const SIZE: usize = HDR + NV12 + BGRA;
+const SIZE: usize = HDR + NV12;
 const MAGIC: u32 = 0x3147_4D43;
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// CLSID da fonte de vídeo (tem que bater com `camera/VCamSampleSource/dllmain.cpp`)
@@ -82,6 +82,16 @@ pub fn installed() -> bool {
     }
 }
 
+/// Alguma versão da câmera está registrada (mesmo que de outra versão do app)?
+pub fn any_installed() -> bool {
+    Command::new("reg")
+        .args(["query", &format!(r"HKLM\SOFTWARE\Classes\CLSID\{CLSID}\InprocServer32"), "/ve"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
 /// Pede para o Windows abrir este .exe como administrador e instalar a câmera. Espera terminar.
 pub fn request_install() -> Result<(), String> {
     run_elevated("--install-camera")?;
@@ -97,7 +107,7 @@ pub fn request_uninstall() -> Result<(), String> {
     run_elevated("--uninstall-camera")
 }
 
-fn run_elevated(arg: &str) -> Result<(), String> {
+pub fn run_elevated(arg: &str) -> Result<(), String> {
     use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
     use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -221,23 +231,17 @@ impl Shm {
             hdr.add(1).write_volatile(W as u32);
             hdr.add(2).write_volatile(H as u32);
             // quadro inicial preto
-            let s = std::slice::from_raw_parts_mut(base.add(HDR), NV12 + BGRA);
+            let s = std::slice::from_raw_parts_mut(base.add(HDR), NV12);
             s[..W * H].fill(16);
-            s[W * H..NV12].fill(128);
-            for px in s[NV12..].chunks_exact_mut(4) {
-                px.copy_from_slice(&[0, 0, 0, 255]);
-            }
+            s[W * H..].fill(128);
             hdr.write_volatile(MAGIC);
             Ok(Shm { base, _h: h, seq: 0 })
         }
     }
 
-    /// (NV12, BGRA) para escrever o próximo quadro.
-    pub fn buffers(&mut self) -> (&mut [u8], &mut [u8]) {
-        unsafe {
-            let s = std::slice::from_raw_parts_mut(self.base.add(HDR), NV12 + BGRA);
-            s.split_at_mut(NV12)
-        }
+    /// NV12 para escrever o próximo quadro.
+    pub fn nv12(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.base.add(HDR), NV12) }
     }
 
     pub fn publish(&mut self) {

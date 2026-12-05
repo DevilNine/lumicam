@@ -1,5 +1,5 @@
 //! Decodifica o H.264 (openh264) e escreve na câmera nativa já girada/espelhada/escalada
-//! para 1920x1080 (NV12 + BGRA), em paralelo por faixas de linhas.
+//! para 1920x1080 (NV12), em paralelo por faixas de linhas.
 use crate::core::Shared;
 use crate::fx::Fx;
 use crate::vcam::{Shm, H, W};
@@ -97,6 +97,7 @@ struct Slot {
 }
 
 fn run(rx: Receiver<VIn>, sh: Arc<Shared>, shm: Shm) {
+    crate::boost_thread();
     let slot = Arc::new(Slot::default());
     {
         let (slot, sh) = (slot.clone(), sh.clone());
@@ -136,6 +137,7 @@ fn run(rx: Receiver<VIn>, sh: Arc<Shared>, shm: Shm) {
             }
         }
         if m.t0.map(|t| t.elapsed().as_secs() >= 10).unwrap_or(true) {
+            crate::telemetry::decode_us((m.dec_us / m.pkts.max(1) as u64) as u32);
             if m.pkts > 0 {
                 crate::log(&format!(
                     "vídeo (10 s): {} pacotes, {} quadros, {} vazios, {} erros; decodificar {:.1} ms/pacote; {} quadros trocados por um mais novo na conversão",
@@ -187,6 +189,7 @@ fn decode(dec: &mut Option<Decoder>, data: &[u8], sh: &Arc<Shared>, slot: &Slot,
 
 /// Gira/espelha/escala, aplica os efeitos e publica na câmera do Windows.
 fn convert_loop(slot: Arc<Slot>, sh: Arc<Shared>, mut shm: Shm) {
+    crate::boost_thread();
     let mut fx = Fx::new(sh.fx_stats.clone());
     let mut n: u64 = 0;
     loop {
@@ -197,53 +200,41 @@ fn convert_loop(slot: Arc<Slot>, sh: Arc<Shared>, mut shm: Shm) {
         };
         let rot = sh.rotation.load(Ordering::Relaxed);
         let mirror = sh.mirror.load(Ordering::Relaxed);
-        let (nv12, bgra) = shm.buffers();
-        convert(&f, rot, mirror, nv12, bgra);
+        // só NV12 (o que Zoom, Teams, Discord e navegadores pedem); se um app pedir RGB32,
+        // a DLL da câmera converte do NV12, sem custo aqui
+        let nv12 = shm.nv12();
+        convert(&f, rot, mirror, nv12);
         let fxc = sh.cfg.lock().unwrap().fx.clone();
-        fx.apply(&fxc, nv12, bgra);
+        fx.apply(&fxc, nv12);
         shm.publish();
+        crate::telemetry::frame();
         n += 1;
         sh.frames.fetch_add(1, Ordering::Relaxed);
         if sh.preview_wanted() && n % 2 == 0 {
-            let (_, bgra) = shm.buffers();
-            sh.set_preview(make_preview(bgra));
+            sh.set_preview(make_preview(shm.nv12()));
         }
     }
 }
 
-fn make_preview(bgra: &[u8]) -> Vec<u8> {
+fn make_preview(nv12: &[u8]) -> Vec<u8> {
+    let (yp, uv) = nv12.split_at(W * H);
     let mut out = vec![0u8; PREVIEW_W * PREVIEW_H * 4];
     out.par_chunks_mut(PREVIEW_W * 4).enumerate().for_each(|(y, row)| {
         let sy = y * H / PREVIEW_H;
         for x in 0..PREVIEW_W {
-            let sx = x * W / PREVIEW_W;
-            let s = (sy * W + sx) * 4;
-            row[x * 4] = bgra[s + 2];
-            row[x * 4 + 1] = bgra[s + 1];
-            row[x * 4 + 2] = bgra[s];
-            row[x * 4 + 3] = 255;
+            let sx = (x * W / PREVIEW_W) & !1;
+            let c = (sy / 2) * W + sx;
+            let (r, g, b) = crate::fx::yuv_to_rgb(yp[sy * W + sx], uv[c], uv[c + 1]);
+            row[x * 4..x * 4 + 4].copy_from_slice(&[r, g, b, 255]);
         }
     });
     out
 }
 
-#[inline(always)]
-fn bgra_px(y: u8, u: u8, v: u8, out: &mut [u8]) {
-    let c = (y as i32 - 16) * 298;
-    let d = u as i32 - 128;
-    let e = v as i32 - 128;
-    let r = (c + 409 * e + 128) >> 8;
-    let g = (c - 100 * d - 208 * e + 128) >> 8;
-    let b = (c + 516 * d + 128) >> 8;
-    out[0] = b.clamp(0, 255) as u8;
-    out[1] = g.clamp(0, 255) as u8;
-    out[2] = r.clamp(0, 255) as u8;
-    out[3] = 255;
-}
 
-/// Converte YUV420p de qualquer tamanho para NV12+BGRA 1920x1080, girando (0/90/180/270,
+/// Converte YUV420p de qualquer tamanho para NV12 1920x1080, girando (0/90/180/270,
 /// sentido horário), espelhando e encaixando com faixas pretas se a proporção mudar.
-pub fn convert(src: &impl YUVSource, rot: u32, mirror: bool, nv12: &mut [u8], bgra: &mut [u8]) {
+pub fn convert(src: &impl YUVSource, rot: u32, mirror: bool, nv12: &mut [u8]) {
     let (sw, sh) = src.dimensions();
     let (ys, us, vs) = src.strides();
     let (yp, up, vp) = (src.y(), src.u(), src.v());
@@ -253,17 +244,12 @@ pub fn convert(src: &impl YUVSource, rot: u32, mirror: bool, nv12: &mut [u8], bg
     if rot == 0 && !mirror && sw == W && sh == H {
         ypl.par_chunks_mut(W * 2)
             .zip(uvpl.par_chunks_mut(W))
-            .zip(bgra.par_chunks_mut(W * 8))
             .enumerate()
-            .for_each(|(j, ((yrows, uvrow), brows))| {
+            .for_each(|(j, (yrows, uvrow))| {
                 let (u_row, v_row) = (&up[j * us..j * us + W / 2], &vp[j * vs..j * vs + W / 2]);
                 for k in 0..2 {
                     let srow = &yp[(2 * j + k) * ys..(2 * j + k) * ys + W];
                     yrows[k * W..k * W + W].copy_from_slice(srow);
-                    let b = &mut brows[k * W * 4..(k + 1) * W * 4];
-                    for x in 0..W {
-                        bgra_px(srow[x], u_row[x / 2], v_row[x / 2], &mut b[x * 4..x * 4 + 4]);
-                    }
                 }
                 for x in 0..W / 2 {
                     uvrow[2 * x] = u_row[x];
@@ -295,18 +281,13 @@ pub fn convert(src: &impl YUVSource, rot: u32, mirror: bool, nv12: &mut [u8], bg
 
     ypl.par_chunks_mut(W * 2)
         .zip(uvpl.par_chunks_mut(W))
-        .zip(bgra.par_chunks_mut(W * 8))
         .enumerate()
-        .for_each(|(j, ((yrows, uvrow), brows))| {
+        .for_each(|(j, (yrows, uvrow))| {
             for k in 0..2 {
                 let y = 2 * j + k;
                 let yrow = &mut yrows[k * W..(k + 1) * W];
-                let brow = &mut brows[k * W * 4..(k + 1) * W * 4];
                 if y < oy || y >= oy + ch {
                     yrow.fill(16);
-                    for p in brow.chunks_exact_mut(4) {
-                        p.copy_from_slice(&[0, 0, 0, 255]);
-                    }
                     if k == 0 {
                         for p in uvrow.iter_mut() {
                             *p = 128;
@@ -323,7 +304,6 @@ pub fn convert(src: &impl YUVSource, rot: u32, mirror: bool, nv12: &mut [u8], bg
                 for x in 0..W {
                     if x < x0 || x >= x0 + cw {
                         yrow[x] = 16;
-                        brow[x * 4..x * 4 + 4].copy_from_slice(&[0, 0, 0, 255]);
                         if k == 0 && x % 2 == 0 {
                             uvrow[x] = 128;
                             uvrow[x + 1] = 128;
@@ -345,7 +325,6 @@ pub fn convert(src: &impl YUVSource, rot: u32, mirror: bool, nv12: &mut [u8], bg
                     let lum = (((top >> 16) * (65536 - wy) + (bot >> 16) * wy) >> 16) as u8;
                     let (cu, cv) = (up[(iy / 2) * us + ix / 2], vp[(iy / 2) * vs + ix / 2]);
                     yrow[x] = lum;
-                    bgra_px(lum, cu, cv, &mut brow[x * 4..x * 4 + 4]);
                     if k == 0 && x % 2 == 0 {
                         uvrow[x] = cu;
                         uvrow[x + 1] = cv;
@@ -392,33 +371,49 @@ mod tests {
         Img { w, h, y, u: vec![128; w * h / 4], v: vec![128; w * h / 4] }
     }
 
-    fn bufs() -> (Vec<u8>, Vec<u8>) {
-        (vec![0u8; W * H * 3 / 2], vec![0u8; W * H * 4])
+    fn nv12() -> Vec<u8> {
+        vec![0u8; W * H * 3 / 2]
     }
 
     #[test]
     fn identity_fast_path() {
         let i = img(W, H);
-        let (mut n, mut b) = bufs();
-        convert(&i, 0, false, &mut n, &mut b);
+        let mut n = nv12();
+        convert(&i, 0, false, &mut n);
         assert_eq!(&n[..W], &i.y[..W]);
         assert_eq!(n[W * H], 128);
+        let mut b = vec![0u8; W * H * 4];
+        crate::fx::nv12_to_bgra(&n, &mut b);
         assert_eq!(b[3], 255);
+        // canto esquerdo escuro (Y 16, cinza) vira preto no BGRA
+        assert!(b[0] < 8 && b[1] < 8 && b[2] < 8, "{:?}", &b[..4]);
+    }
+
+    #[test]
+    fn preview_from_nv12_is_rgba() {
+        let i = img(W, H);
+        let mut n = nv12();
+        convert(&i, 0, false, &mut n);
+        let p = make_preview(&n);
+        assert_eq!(p.len(), PREVIEW_W * PREVIEW_H * 4);
+        assert_eq!(p[3], 255);
+        let last = (PREVIEW_W - 1) * 4;
+        assert!(p[last] > p[0], "direita clara na prévia");
     }
 
     #[test]
     fn mirror_flips_columns() {
         let i = img(W, H);
-        let (mut n, mut b) = bufs();
-        convert(&i, 0, true, &mut n, &mut b);
+        let mut n = nv12();
+        convert(&i, 0, true, &mut n);
         assert!(n[0] > n[W - 1], "espelhado: esquerda clara");
     }
 
     #[test]
     fn upscale_720p_fills_frame() {
         let i = img(1280, 720);
-        let (mut n, mut b) = bufs();
-        convert(&i, 0, false, &mut n, &mut b);
+        let mut n = nv12();
+        convert(&i, 0, false, &mut n);
         assert!(n[W * 540 + 1900] > n[W * 540 + 20]);
         assert!(n[W * 540 + 1900] > 150);
     }
@@ -426,8 +421,8 @@ mod tests {
     #[test]
     fn rotate_90_letterboxes() {
         let i = img(W, H);
-        let (mut n, mut b) = bufs();
-        convert(&i, 90, false, &mut n, &mut b);
+        let mut n = nv12();
+        convert(&i, 90, false, &mut n);
         // retrato dentro de paisagem: laterais pretas
         assert_eq!(n[W * 540 + 10], 16);
         assert_eq!(n[W * 540 + 1910], 16);

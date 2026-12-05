@@ -13,6 +13,8 @@ mod net;
 mod tray;
 mod ui;
 mod vcam;
+mod telemetry;
+mod update;
 mod video;
 
 use std::io::Write;
@@ -34,6 +36,34 @@ pub fn log(msg: &str) {
             let _ = f.write_all(line.as_bytes());
         }
     }
+    telemetry::log_line(&line);
+}
+
+/// Abre um link no navegador padrão.
+pub fn open_url(url: &str) {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let w = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    unsafe {
+        ShellExecuteW(std::ptr::null_mut(), w("open").as_ptr(), w(url).as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
+    }
+}
+
+/// Sobe a prioridade da thread atual (decodificar e converter o vídeo): com o PC ocupado por
+/// outros programas, ela não fica esperando a vez e a câmera não engasga.
+pub fn boost_thread() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+}
+
+/// Abre o log; se o arquivo estiver preso (outro processo, antivírus), usa um nome com o PID
+/// em vez de rodar o app inteiro sem log.
+fn open_log(dir: &std::path::Path) -> Option<std::fs::File> {
+    std::fs::File::create(dir.join("lumicam.log"))
+        .or_else(|_| std::fs::File::create(dir.join(format!("lumicam-{}.log", std::process::id()))))
+        .ok()
 }
 
 fn now_hms() -> String {
@@ -86,11 +116,10 @@ fn handle_local(sh: &Arc<core::Shared>, cmd: &str) {
         "ligar" | "resume" => sh.send(core::Cmd::Enable(true)),
         "trocar" | "swap" => ui::swap_camera(sh),
         "sair" | "quit" => quit(sh),
-        "esconder" | "hide" => {
-            if let Some(c) = sh.ctx.get() {
-                c.send_viewport_cmd(eframe::egui::ViewportCommand::Visible(false));
-            }
-        }
+        "verificar" | "check-update" => update::check(sh),
+        // instala a versão já encontrada (scripts e testes; na janela é o botão Atualizar)
+        "atualizar" | "update" => update::install(sh),
+        "esconder" | "hide" => sh.set_visible(false),
         "som" | "sound" => {
             let on = !sh.cfg().audio_enabled;
             sh.update_cfg(|c| c.audio_enabled = on);
@@ -200,6 +229,16 @@ fn main() {
             }
         });
     }
+    // cópia elevada do atualizador: troca o .exe em Program Files
+    if let Some(new) = args.iter().position(|a| a == "--apply-update").and_then(|i| args.get(i + 1)) {
+        std::process::exit(match update::apply_elevated(std::path::Path::new(new)) {
+            Ok(()) => 0,
+            Err(e) => {
+                message_box(&e);
+                1
+            }
+        });
+    }
     if args.iter().any(|a| a == "--uninstall-camera") {
         let _ = vcam::uninstall_elevated();
         return;
@@ -210,6 +249,10 @@ fn main() {
         send_local(&cmd);
         return;
     }
+    // versão nova acabou de entrar no lugar: espera a antiga fechar antes de abrir
+    if let Some(pid) = args.iter().position(|a| a == "--after-update").and_then(|i| args.get(i + 1)).and_then(|p| p.parse().ok()) {
+        update::after_update(pid);
+    }
     // instância única: abrir de novo só mostra a janela que já está aberta
     if !take_instance() {
         send_local("mostrar");
@@ -217,8 +260,12 @@ fn main() {
     }
     let dir = config::dir();
     let _ = std::fs::create_dir_all(&dir);
-    let _ = LOG.set(Mutex::new(std::fs::File::create(dir.join("lumicam.log")).ok()));
+    let _ = LOG.set(Mutex::new(open_log(&dir)));
     log(concat!("Lumicam ", env!("CARGO_PKG_VERSION"), " iniciado"));
+    // poucas threads de apoio: com uma por núcleo (12 aqui), todas acordavam 60x por segundo e
+    // giravam à toa entre os quadros; 4 dão conta de 1080p60 com folga
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 4);
+    let _ = rayon::ThreadPoolBuilder::new().num_threads(threads).build_global();
 
     let cfg = config::AppConfig::load();
     i18n::set(&cfg.lang);
@@ -255,6 +302,8 @@ fn main() {
 
     serve_local(sh.clone());
     tray::spawn(sh.clone());
+    update::spawn_auto(sh.clone());
+    telemetry::spawn(sh.clone());
 
     // --tray: começa escondido na bandeja (iniciar com o Windows, testes)
     let hidden = args.iter().any(|a| a == "--tray");

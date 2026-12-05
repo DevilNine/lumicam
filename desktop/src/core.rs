@@ -88,6 +88,8 @@ pub struct Shared {
     pub need_key: AtomicBool,
     pub src_size: AtomicU64,
     ui_seen_ms: AtomicU64,
+    /// A janela está visível? Escondida na bandeja, ela não desenha nem pede prévia.
+    pub ui_visible: AtomicBool,
     pub preview: Mutex<(u64, Vec<u8>)>,
     pub ctx: OnceLock<eframe::egui::Context>,
     pub host: Mutex<Host>,
@@ -114,6 +116,7 @@ impl Shared {
             need_key: AtomicBool::new(false),
             src_size: AtomicU64::new(0),
             ui_seen_ms: AtomicU64::new(0),
+            ui_visible: AtomicBool::new(true),
             preview: Mutex::new((0, Vec::new())),
             ctx: OnceLock::new(),
             host: Mutex::new(Host::new()),
@@ -131,6 +134,9 @@ impl Shared {
     }
 
     pub fn repaint(&self) {
+        if !self.ui_visible.load(Ordering::Relaxed) {
+            return;
+        }
         if let Some(c) = self.ctx.get() {
             c.request_repaint();
         }
@@ -147,6 +153,16 @@ impl Shared {
 
     pub fn now_ms(&self) -> u64 {
         self.t0.elapsed().as_millis() as u64
+    }
+
+    /// Mostra ou esconde a janela, lembrando o estado (escondida = custo zero de desenho).
+    /// Esconder só marca o estado: a própria janela se esconde no fim de um quadro sem
+    /// redesenho pendente (ver `ui::App::update`). Mostrar é feito por `ui::show_window`.
+    pub fn set_visible(&self, on: bool) {
+        self.ui_visible.store(on, Ordering::Relaxed);
+        if let Some(c) = self.ctx.get() {
+            c.request_repaint();
+        }
     }
 
     pub fn ui_seen(&self) {
@@ -512,6 +528,7 @@ impl Worker {
         std::thread::Builder::new()
             .name("leitor-wifi".into())
             .spawn(move || {
+                crate::boost_thread();
                 // atraso extra: (chegada no PC - horário da câmera) comparado ao menor valor dos
                 // últimos 10 s. O relógio dos dois não precisa bater: só a variação importa.
                 let mut win: VecDeque<(u64, i64)> = VecDeque::new();

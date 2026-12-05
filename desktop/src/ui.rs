@@ -74,6 +74,7 @@ fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
 }
 
 pub fn run(sh: Arc<Shared>, hidden: bool) -> eframe::Result {
+    sh.ui_visible.store(!hidden, Ordering::Relaxed);
     let img = image::load_from_memory(include_bytes!("../assets/icon.png")).expect("icon.png").to_rgba8();
     let (w, h) = img.dimensions();
     let icon = egui::IconData { rgba: img.into_raw(), width: w, height: h };
@@ -82,8 +83,7 @@ pub fn run(sh: Arc<Shared>, hidden: bool) -> eframe::Result {
             .with_title(TITLE)
             .with_inner_size([1200.0, 740.0])
             .with_min_inner_size([1000.0, 640.0])
-            .with_visible(!hidden)
-            .with_icon(Arc::new(icon)),
+                        .with_icon(Arc::new(icon)),
         centered: true,
         ..Default::default()
     };
@@ -177,12 +177,18 @@ enum Tab {
 
 struct App {
     sh: Arc<Shared>,
+    /// a janela já foi escondida de fato (em `hide_native`)
+    hidden: bool,
+    /// quadros desenhados (o eframe mostra a janela à força depois do primeiro)
+    frames: u64,
     tex: Option<TextureHandle>,
     logo: TextureHandle,
     tex_seq: u64,
     tab: Tab,
     pair_open: bool,
     forget_confirm: bool,
+    /// a janela "Nova atualização" está aberta (fica aberta durante o download)
+    upd_modal: bool,
     code: String,
     bitrate_mbps: f32,
     outputs: Vec<(String, String)>,
@@ -198,6 +204,14 @@ impl App {
         let (w, h) = img.dimensions();
         let logo = ctx.load_texture("logo", ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &img.into_raw()), TextureOptions::LINEAR);
         let c = sh.cfg();
+        // com --tray: camufla antes do primeiro quadro (o eframe mostra a janela à força depois
+        // dele); o `update` minimiza em seguida
+        if !sh.ui_visible.load(Ordering::Relaxed) {
+            let h = own_window();
+            if !h.is_null() {
+                cloak(h, true);
+            }
+        }
         let pair_open = c.device.is_none() && c.mode == Mode::Wifi;
         if pair_open {
             sh.send(Cmd::Scan);
@@ -209,8 +223,11 @@ impl App {
             tex: None,
             logo,
             tex_seq: 0,
+            hidden: false,
+            frames: 0,
             pair_open,
             forget_confirm: false,
+            upd_modal: false,
             code: String::new(),
             outputs: Vec::new(),
             installing: Arc::new(AtomicBool::new(false)),
@@ -382,19 +399,67 @@ pub fn swap_camera(sh: &Arc<Shared>) {
     }
 }
 
-pub fn show_window(sh: &Arc<Shared>) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW};
-    let title: Vec<u16> = TITLE.encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe {
-        let h = FindWindowW(std::ptr::null(), title.as_ptr());
-        if !h.is_null() {
-            ShowWindow(h, SW_SHOW);
-            ShowWindow(h, SW_RESTORE);
-            SetForegroundWindow(h);
+/// A janela principal deste processo. Procura pelo título só entre as janelas do próprio
+/// processo: uma pasta do Explorer chamada "Lumicam" tem o mesmo título.
+fn own_window() -> windows_sys::Win32::Foundation::HWND {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, GetWindowThreadProcessId};
+    unsafe extern "system" fn each(h: HWND, out: LPARAM) -> i32 {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, &mut pid);
+        if pid != std::process::id() {
+            return 1;
         }
+        let mut buf = [0u16; 64];
+        let n = GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
+        if String::from_utf16_lossy(&buf[..n]) == TITLE {
+            *(out as *mut HWND) = h;
+            return 0;
+        }
+        1
     }
+    let mut found: HWND = std::ptr::null_mut();
+    unsafe {
+        EnumWindows(Some(each), &mut found as *mut HWND as LPARAM);
+    }
+    found
+}
+
+/// Camufla a janela (DWM) e a minimiza, em vez de escondê-la.
+///
+/// Por quê: o eframe 0.32 entra em modo de giro contínuo (`ControlFlow::Poll`) a cada pedido
+/// de redesenho e só sai dele quando a janela pinta. Uma janela escondida (`SW_HIDE`) nunca
+/// pinta, então qualquer pedido que chegue depois (perder o foco, o X) deixava o app a 100%
+/// de um núcleo. Camuflada, ela continua "visível" para o Windows: pinta, o laço volta a
+/// esperar, e mesmo assim some da tela, da barra de tarefas e do Alt+Tab.
+fn cloak(h: windows_sys::Win32::Foundation::HWND, on: bool) {
+    use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
+    let v: i32 = on as i32;
+    unsafe {
+        DwmSetWindowAttribute(h, DWMWA_CLOAK as u32, &v as *const i32 as *const _, 4);
+    }
+}
+
+fn hide_native(ctx: &egui::Context) {
+    let h = own_window();
+    if !h.is_null() {
+        cloak(h, true);
+    }
+    // minimizada, ela devolve o foco do teclado para outra janela. Pelo egui (e não por
+    // ShowWindow direto, no meio da pintura): assim o winit sabe do estado e não desfaz.
+    ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+}
+
+pub fn show_window(sh: &Arc<Shared>) {
+    sh.set_visible(true);
+    let h = own_window();
+    if !h.is_null() {
+        cloak(h, false);
+    }
+    // restaurar e dar o foco pelo egui (o winit guarda se a janela está minimizada; mexer
+    // direto pelo Windows deixava esse estado errado e a janela voltava a minimizar)
     if let Some(c) = sh.ctx.get() {
-        c.send_viewport_cmd(ViewportCommand::Visible(true));
+        c.send_viewport_cmd(ViewportCommand::Minimized(false));
         c.send_viewport_cmd(ViewportCommand::Focus);
         c.request_repaint();
     }
@@ -415,10 +480,34 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.sh.ui_seen();
         if ctx.input(|i| i.viewport().close_requested()) && !self.sh.quitting.load(Ordering::SeqCst) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            self.sh.ui_visible.store(false, Ordering::Relaxed);
+        }
+        // escondida na bandeja ou minimizada: não pede prévia nem redesenho (antes ela se
+        // redesenhava sem parar mesmo invisível)
+        let visible = self.sh.ui_visible.load(Ordering::Relaxed);
+        if visible {
+            self.hidden = false;
+        }
+        // Esconder pelo próprio Windows (ver `hide_native`); o Visible(false) do egui faria o
+        // eframe girar sem parar. Escondida, a janela não monta nada: qualquer elemento na
+        // tela (cursor piscando, animação) pedia outro quadro, e a janela fechada no X
+        // continuava gastando ~8% de um núcleo.
+        self.frames += 1;
+        if !visible {
+            if !self.hidden && self.frames > 2 {
+                hide_native(ctx);
+                self.hidden = true;
+            }
+            if self.hidden {
+                return;
+            }
+        }
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let shown = visible && !minimized;
+        if shown {
+            self.sh.ui_seen();
         }
         let st = self.sh.status();
         {
@@ -466,8 +555,15 @@ impl eframe::App for App {
             self.actions(ui, &st);
         });
 
+        if shown {
+            self.update_modal(ctx);
+        }
+
         let anim = matches!(st.phase, Phase::Streaming | Phase::Connected) || busy(&st) || st.scanning || self.tab == Tab::Sound;
-        ctx.request_repaint_after(std::time::Duration::from_millis(if anim { 50 } else { 300 }));
+        // escondida ou minimizada: nada agendado (ao restaurar, o Windows manda pintar de novo)
+        if shown {
+            ctx.request_repaint_after(std::time::Duration::from_millis(if anim { 50 } else { 300 }));
+        }
     }
 }
 
@@ -745,7 +841,7 @@ impl App {
                     crate::quit(&self.sh);
                 }
                 if ui.add(quiet(with_icon(ic::EYE_SLASH, t("act.hide")))).on_hover_text(t("act.hide_tip")).clicked() {
-                    ui.ctx().send_viewport_cmd(ViewportCommand::Visible(false));
+                    self.sh.set_visible(false);
                 }
             });
         });
@@ -1287,6 +1383,145 @@ impl App {
 
     // ---- aba App ---------------------------------------------------------------------------------
 
+    /// Janela "Nova atualização disponível": Atualizar / Depois.
+    fn update_modal(&mut self, ctx: &egui::Context) {
+        use crate::update::{self, State};
+        let state = update::state();
+        if !self.upd_modal {
+            if update::prompt().is_none() {
+                return;
+            }
+            self.upd_modal = true;
+        }
+        let busy = matches!(state, State::Downloading | State::Restarting);
+        let mut close = false;
+        let resp = egui::Modal::new(Id::new("atualizacao"))
+            .backdrop_color(Color32::from_black_alpha(150))
+            .frame(Frame::new().fill(SURFACE).stroke(Stroke::new(1.0_f32, LINE)).corner_radius(12).inner_margin(Margin::same(S6 as i8)))
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = S3;
+                    ui.label(RichText::new(ic::ARROW_CIRCLE_UP).size(28.0).color(ACCENT));
+                    ui.label(RichText::new(t("upd.title")).font(semi(T_TITLE)).color(TEXT));
+                });
+                ui.add_space(S3);
+                match &state {
+                    State::Available(r) => {
+                        ui.add(egui::Label::new(RichText::new(tf("upd.body", &[&r.version, &update::current()])).color(TEXT)).wrap());
+                        ui.add_space(S1);
+                        hint(ui, t("upd.how"));
+                        ui.add_space(S4);
+                        ui.horizontal(|ui| {
+                            if ui.add(primary(with_icon(ic::DOWNLOAD_SIMPLE, t("upd.now")))).clicked() {
+                                update::install(&self.sh);
+                            }
+                            if ui.add(quiet(t("upd.later").into())).clicked() {
+                                update::later();
+                                close = true;
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.add(egui::Button::new(RichText::new(t("upd.notes")).size(T_SMALL).color(DIM)).frame(false)).clicked() {
+                                    crate::open_url(&r.page);
+                                }
+                            });
+                        });
+                    }
+                    State::Downloading | State::Restarting => {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Spinner::new().size(16.0).color(ACCENT));
+                            ui.label(RichText::new(if matches!(state, State::Restarting) { t("upd.restarting") } else { t("upd.downloading") }).color(TEXT));
+                        });
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                    }
+                    State::Error(e) => {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(ic::WARNING).size(16.0).color(ERR));
+                            ui.add(egui::Label::new(RichText::new(t("upd.failed")).color(TEXT)).wrap());
+                        });
+                        hint(ui, t(e));
+                        ui.add_space(S4);
+                        ui.horizontal(|ui| {
+                            if ui.add(secondary(t("upd.close").into())).clicked() {
+                                close = true;
+                            }
+                            if ui.add(quiet(with_icon(ic::GITHUB_LOGO, t("upd.manual")))).clicked() {
+                                crate::open_url(update::RELEASES);
+                            }
+                        });
+                    }
+                    _ => close = true,
+                }
+            });
+        // Esc ou clique fora: o mesmo que "Depois" (menos durante o download)
+        if !busy && resp.should_close() {
+            update::later();
+            close = true;
+        }
+        if close {
+            self.upd_modal = false;
+        }
+    }
+
+    fn section_updates(&mut self, ui: &mut Ui) {
+        use crate::update::{self, State};
+        section(ui, false, ic::ARROWS_CLOCKWISE, t("upd.section"));
+        let state = update::state();
+        ui.horizontal(|ui| {
+            let (icon, color, text) = match &state {
+                State::Checking => (ic::SPINNER, DIM, t("upd.checking").to_string()),
+                State::Available(r) => (ic::ARROW_CIRCLE_UP, ACCENT, tf("upd.available", &[&r.version])),
+                State::Downloading | State::Restarting => (ic::DOWNLOAD_SIMPLE, ACCENT, t("upd.downloading").to_string()),
+                State::Error(_) => (ic::WARNING, WARN, t("upd.check_failed").to_string()),
+                State::UpToDate => (ic::CHECK_CIRCLE, OK, tf("upd.latest", &[&update::current()])),
+                State::Idle => (ic::INFO, DIM, tf("upd.version", &[&update::current()])),
+            };
+            ui.label(RichText::new(icon).size(16.0).color(color));
+            ui.label(RichText::new(text).color(TEXT));
+        });
+        if let State::Error(e) = &state {
+            hint(ui, t(e));
+        }
+        ui.add_space(S1);
+        ui.horizontal(|ui| {
+            let working = matches!(state, State::Checking | State::Downloading | State::Restarting);
+            if let State::Available(_) = state {
+                if ui.add(primary(with_icon(ic::DOWNLOAD_SIMPLE, t("upd.now")))).clicked() {
+                    self.upd_modal = true;
+                    update::install(&self.sh);
+                }
+            }
+            if ui.add_enabled(!working, quiet(with_icon(ic::ARROWS_CLOCKWISE, t("upd.check")))).clicked() {
+                update::check(&self.sh);
+            }
+        });
+        let mut auto = self.sh.cfg().update_check;
+        if toggle_row(ui, t("upd.auto"), Some(t("upd.auto_tip")), &mut auto) {
+            self.sh.update_cfg(|c| c.update_check = auto);
+        }
+    }
+
+    fn section_report(&mut self, ui: &mut Ui) {
+        section(ui, false, ic::CHART_LINE, t("tel.section"));
+        let mut on = self.sh.cfg().telemetry;
+        if toggle_row(ui, t("tel.toggle"), None, &mut on) {
+            self.sh.update_cfg(|c| c.telemetry = on);
+            crate::telemetry::set_enabled(&self.sh, on);
+        }
+        hint(ui, t("tel.desc"));
+        if on {
+            ui.add_space(S1);
+            ui.horizontal(|ui| {
+                if ui.add(quiet(with_icon(ic::FILE_TEXT, t("tel.view")))).clicked() {
+                    crate::telemetry::open_report(&self.sh);
+                }
+                if ui.add(quiet(with_icon(ic::PAPER_PLANE_TILT, t("tel.send")))).on_hover_text(t("tel.send_tip")).clicked() {
+                    crate::telemetry::send_issue(&self.sh);
+                }
+            });
+        }
+    }
+
     fn tab_app(&mut self, ui: &mut Ui, st: &Status) {
         let cfg = self.sh.cfg();
         section(ui, true, ic::GLOBE, t("app.language"));
@@ -1332,6 +1567,9 @@ impl App {
             }
             self.was_installing = installing;
         }
+
+        self.section_updates(ui);
+        self.section_report(ui);
 
         section(ui, false, ic::INFO, t("app.about"));
         ui.label(RichText::new(format!("Lumicam {}", env!("CARGO_PKG_VERSION"))).font(semi(T_BODY)));
