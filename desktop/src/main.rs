@@ -60,8 +60,11 @@ pub fn boost_thread() {
 
 /// Abre o log; se o arquivo estiver preso (outro processo, antivírus), usa um nome com o PID
 /// em vez de rodar o app inteiro sem log.
-fn open_log(dir: &std::path::Path) -> Option<std::fs::File> {
-    std::fs::File::create(dir.join("lumicam.log"))
+fn open_log(dir: &std::path::Path, append: bool) -> Option<std::fs::File> {
+    // depois de uma atualização, continua o registro da versão anterior (o que aconteceu na
+    // troca fica junto)
+    let main = if append { std::fs::OpenOptions::new().append(true).create(true).open(dir.join("lumicam.log")) } else { std::fs::File::create(dir.join("lumicam.log")) };
+    main
         .or_else(|_| std::fs::File::create(dir.join(format!("lumicam-{}.log", std::process::id()))))
         .ok()
 }
@@ -260,7 +263,7 @@ fn main() {
     }
     let dir = config::dir();
     let _ = std::fs::create_dir_all(&dir);
-    let _ = LOG.set(Mutex::new(open_log(&dir)));
+    let _ = LOG.set(Mutex::new(open_log(&dir, args.iter().any(|a| a == "--after-update"))));
     log(concat!("Lumicam ", env!("CARGO_PKG_VERSION"), " iniciado"));
     // poucas threads de apoio: com uma por núcleo (12 aqui), todas acordavam 60x por segundo e
     // giravam à toa entre os quadros; 4 dão conta de 1080p60 com folga

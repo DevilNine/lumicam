@@ -313,6 +313,8 @@ pub fn install(sh: &Arc<Shared>) {
             crate::log(&format!("atualização: trocado para {}, reabrindo", r.version));
             let mut c = Command::new(&target);
             c.args(["--after-update", &std::process::id().to_string()]);
+            // a versão de teste não passa adiante
+            c.env_remove("LUMICAM_FAKE_VERSION");
             // estava na bandeja: a versão nova também abre escondida
             if !sh.ui_visible.load(Ordering::Relaxed) {
                 c.arg("--tray");

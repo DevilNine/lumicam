@@ -440,7 +440,47 @@ fn cloak(h: windows_sys::Win32::Foundation::HWND, on: bool) {
     }
 }
 
-fn hide_native(ctx: &egui::Context) {
+/// Tira ou devolve o botão da janela na barra de tarefas (`ITaskbarList`). Camuflada, a
+/// janela some da tela mas o botão ficava lá, com o app só na bandeja.
+fn taskbar_tab(h: windows_sys::Win32::Foundation::HWND, on: bool) {
+    use std::ffi::c_void;
+    use windows_sys::core::GUID;
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+    const CLSID_TASKBAR_LIST: GUID = GUID::from_u128(0x56fdf344_fd6d_11d0_958a_006097c9a090);
+    const IID_ITASKBAR_LIST: GUID = GUID::from_u128(0x56fdf342_fd6d_11d0_958a_006097c9a090);
+    #[repr(C)]
+    struct Vtbl {
+        _query_interface: usize,
+        _add_ref: usize,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        hr_init: unsafe extern "system" fn(*mut c_void) -> i32,
+        add_tab: unsafe extern "system" fn(*mut c_void, HWND) -> i32,
+        delete_tab: unsafe extern "system" fn(*mut c_void, HWND) -> i32,
+    }
+    if h.is_null() {
+        return;
+    }
+    unsafe {
+        // já iniciado nesta thread (o winit inicia na principal): devolve S_FALSE, tudo bem
+        CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        let mut p: *mut c_void = std::ptr::null_mut();
+        if CoCreateInstance(&CLSID_TASKBAR_LIST, std::ptr::null_mut(), CLSCTX_INPROC_SERVER, &IID_ITASKBAR_LIST, &mut p) < 0 || p.is_null() {
+            return;
+        }
+        let vt = &**(p as *mut *const Vtbl);
+        if (vt.hr_init)(p) >= 0 {
+            if on {
+                (vt.add_tab)(p, h);
+            } else {
+                (vt.delete_tab)(p, h);
+            }
+        }
+        (vt.release)(p);
+    }
+}
+
+fn hide_native(ctx: &egui::Context, sh: &Arc<Shared>) {
     let h = own_window();
     if !h.is_null() {
         cloak(h, true);
@@ -448,6 +488,17 @@ fn hide_native(ctx: &egui::Context) {
     // minimizada, ela devolve o foco do teclado para outra janela. Pelo egui (e não por
     // ShowWindow direto, no meio da pintura): assim o winit sabe do estado e não desfaz.
     ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+    // o botão da barra sai depois que a janela minimizou (minimizar põe ele de volta)
+    let (sh, hw) = (sh.clone(), h as usize);
+    std::thread::spawn(move || {
+        for _ in 0..3 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            if sh.ui_visible.load(Ordering::Relaxed) {
+                return;
+            }
+            taskbar_tab(hw as _, false);
+        }
+    });
 }
 
 pub fn show_window(sh: &Arc<Shared>) {
@@ -455,6 +506,7 @@ pub fn show_window(sh: &Arc<Shared>) {
     let h = own_window();
     if !h.is_null() {
         cloak(h, false);
+        taskbar_tab(h, true);
     }
     // restaurar e dar o foco pelo egui (o winit guarda se a janela está minimizada; mexer
     // direto pelo Windows deixava esse estado errado e a janela voltava a minimizar)
@@ -497,7 +549,7 @@ impl eframe::App for App {
         self.frames += 1;
         if !visible {
             if !self.hidden && self.frames > 2 {
-                hide_native(ctx);
+                hide_native(ctx, &self.sh);
                 self.hidden = true;
             }
             if self.hidden {
