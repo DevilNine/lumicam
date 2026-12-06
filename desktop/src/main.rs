@@ -12,6 +12,7 @@ mod hwdec;
 mod i18n;
 mod look;
 mod net;
+mod shortcut;
 mod tray;
 mod ui;
 mod vcam;
@@ -267,6 +268,13 @@ fn main() {
     let _ = std::fs::create_dir_all(&dir);
     let _ = LOG.set(Mutex::new(open_log(&dir, args.iter().any(|a| a == "--after-update"))));
     log(concat!("Lumicam ", env!("CARGO_PKG_VERSION"), " iniciado"));
+    // instalado em Program Files sem atalho (versões até 2.2.0): cria no menu do usuário
+    if std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p == vcam::install_dir())).unwrap_or(false) && !shortcut::exists() {
+        std::thread::spawn(|| match shortcut::create(false) {
+            Ok(()) => log("atalho criado no menu Iniciar"),
+            Err(e) => log(&format!("atalho do menu Iniciar: {e}")),
+        });
+    }
     // poucas threads de apoio: com uma por núcleo (12 aqui), todas acordavam 60x por segundo e
     // giravam à toa entre os quadros; 4 dão conta de 1080p60 com folga
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 4);

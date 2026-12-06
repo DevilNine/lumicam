@@ -147,6 +147,10 @@ pub fn install_elevated() -> Result<(), String> {
         std::fs::write(&dll, DLL_BIN).map_err(|e| format!("gravar {}: {e}", dll.display()))?;
     }
     regsvr32(&dll, false)?;
+    // atalho no menu Iniciar de todos os usuários (pesquisável); falhar aqui não impede a câmera
+    if let Err(e) = crate::shortcut::create(true) {
+        crate::log(&format!("atalho do menu Iniciar: {e}"));
+    }
     // a CLSID do Lente 2.0 não pode continuar apontando para cá
     let _ = Command::new("reg")
         .args(["delete", &format!(r"HKLM\SOFTWARE\Classes\CLSID\{OLD_CLSID}"), "/f"])
@@ -176,6 +180,7 @@ pub fn uninstall_elevated() -> Result<(), String> {
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+    crate::shortcut::remove();
     Ok(())
 }
 

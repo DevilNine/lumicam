@@ -115,7 +115,45 @@ fn curl_cmd() -> Command {
     c
 }
 
+/// A API do GitHub sem login aceita só 60 consultas por hora por IP; com internet
+/// compartilhada (CGNAT) esse limite acaba e a consulta volta 403. O link
+/// `releases/latest` não tem esse limite: ele redireciona para a página da versão.
 fn fetch_latest() -> Result<Release, String> {
+    match latest_by_link() {
+        Ok(r) => Ok(r),
+        Err(e) => {
+            crate::log(&format!("atualização: link do GitHub falhou ({e}); tentando a API"));
+            latest_by_api()
+        }
+    }
+}
+
+fn latest_by_link() -> Result<Release, String> {
+    let out = curl_cmd()
+        .args(["-I", "--max-time", "20", "-o", "NUL", "-w", "%{url_effective}", RELEASES])
+        .output()
+        .map_err(|e| format!("curl: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    release_from_url(String::from_utf8_lossy(&out.stdout).trim())
+}
+
+fn release_from_url(url: &str) -> Result<Release, String> {
+    let tag = url
+        .strip_prefix("https://github.com/DevilNine/lumicam/releases/tag/")
+        .filter(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-'))
+        .ok_or_else(|| format!("endereço inesperado: {url}"))?;
+    let dl = format!("https://github.com/DevilNine/lumicam/releases/download/{tag}/");
+    Ok(Release {
+        version: tag.trim_start_matches(['v', 'V']).to_string(),
+        page: url.to_string(),
+        exe_url: format!("{dl}Lumicam.exe"),
+        sums_url: format!("{dl}SHA256SUMS.txt"),
+    })
+}
+
+fn latest_by_api() -> Result<Release, String> {
     let out = curl_cmd()
         .args(["--max-time", "20", "-H", "Accept: application/vnd.github+json", API])
         .output()
@@ -390,8 +428,29 @@ mod tests {
         assert_eq!(expected_hash(s, "outro.exe"), None);
     }
 
+    /// Consulta de verdade (rede): `cargo test -p lumicam live_latest -- --ignored`
+    #[test]
+    #[ignore]
+    fn live_latest() {
+        let r = latest_by_link().unwrap();
+        println!("link: {} {} {}", r.version, r.exe_url, r.sums_url);
+        assert!(newer(&r.version, "2.0.0"));
+        let sums = std::env::temp_dir().join(format!("lumicam-sums-{}", std::process::id()));
+        download(&r.sums_url, &sums).unwrap();
+        let txt = std::fs::read_to_string(&sums).unwrap();
+        let _ = std::fs::remove_file(&sums);
+        assert!(expected_hash(&txt, "Lumicam.exe").is_some());
+    }
+
     #[test]
     fn release_json() {
+        let r = release_from_url("https://github.com/DevilNine/lumicam/releases/tag/v2.2.1").unwrap();
+        assert_eq!(r.version, "2.2.1");
+        assert_eq!(r.exe_url, "https://github.com/DevilNine/lumicam/releases/download/v2.2.1/Lumicam.exe");
+        assert_eq!(r.sums_url, "https://github.com/DevilNine/lumicam/releases/download/v2.2.1/SHA256SUMS.txt");
+        assert!(release_from_url("https://github.com/DevilNine/lumicam/releases").is_err());
+        assert!(release_from_url("https://github.com/DevilNine/lumicam/releases/tag/v1/../x").is_err());
+        assert!(release_from_url("https://evil.example/DevilNine/lumicam/releases/tag/v9.9.9").is_err());
         let j = br#"{"tag_name":"v2.1.2","html_url":"https://github.com/DevilNine/lumicam/releases/tag/v2.1.2",
             "assets":[{"name":"Lumicam.exe","browser_download_url":"https://github.com/DevilNine/lumicam/releases/download/v2.1.2/Lumicam.exe"},
                       {"name":"SHA256SUMS.txt","browser_download_url":"https://github.com/DevilNine/lumicam/releases/download/v2.1.2/SHA256SUMS.txt"}]}"#;
