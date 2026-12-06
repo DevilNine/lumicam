@@ -96,9 +96,10 @@ Linha de comando para atalhos e scripts: `Lumicam.exe --cmd mostrar|esconder|par
 - **7 estilos** e ajuste próprio de brilho, contraste, saturação, temperatura, tom, sombras e nitidez.
 - **Luz automática:** clareia aos poucos uma imagem escura e não mexe numa boa (uma consulta de tabela por pixel).
 - **LUT (.cube):** o mesmo visual que você usa no Premiere, DaVinci ou Photoshop (~5 ms por quadro em 1080p, só se ligada).
-- **Decodificação na placa de vídeo:** o H.264 passa pelo decodificador Media Foundation do próprio Windows, no bloco de
-  vídeo da GPU, com o OpenH264 de reserva. Num fluxo parecido com o do celular (1080p30, 10 Mb/s, perfil High): ~4 ms de
-  CPU por quadro em vez de ~22 ms.
+- **Decodificação mais rápida:** o H.264 passa pelo decodificador Media Foundation do próprio Windows, com o OpenH264 de
+  reserva. Medido com o celular (1080p30, 10 Mb/s): 7,7 ms por quadro em vez de 12 ms, mesma CPU, menos RAM. O caminho
+  pela placa de vídeo existe (`LUMICAM_DECODER=gpu`), mas fica desligado: economizou pouca CPU, dobrou o tempo por quadro
+  e usou ~70 MB a mais de RAM.
 
 **Som**
 - O som do PC toca no celular (WASAPI loopback, PCM 48 kHz). Silêncio não trafega.
@@ -179,7 +180,7 @@ flowchart LR
     SPK["Alto-falante (AAudio)"]
   end
   subgraph PC["PC com Windows 11 (Lumicam.exe, Rust)"]
-    DEC["Decodificador H.264: Media Foundation na GPU,<br/>OpenH264 de reserva (thread própria)"] --> FX["Efeitos<br/>recorte por IA (ONNX), chroma key, estilos"]
+    DEC["Decodificador H.264: Media Foundation,<br/>OpenH264 de reserva (thread própria)"] --> FX["Efeitos<br/>recorte por IA (ONNX), chroma key, estilos"]
     FX --> SHM["Memória compartilhada<br/>NV12 + BGRA"]
     SHM --> VCAM["Câmera Lumicam<br/>câmera virtual Media Foundation (C++)"]
     VCAM --> APPS["Zoom · Teams · Discord · OBS · navegador"]

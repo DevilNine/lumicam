@@ -29,6 +29,7 @@ pub struct MfDecoder {
     _mgr: Option<IMFDXGIDeviceManager>,
     pub gpu: bool,
     provides_samples: bool,
+    told: std::cell::Cell<bool>,
     out_size: u32,
     /// tamanho visível (sem as linhas de enchimento, ex.: 1088 -> 1080)
     vis: (usize, usize),
@@ -90,7 +91,7 @@ impl MfDecoder {
             it.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
             it.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
             mft.SetInputType(0, &it, 0)?;
-            let mut d = MfDecoder { mft, _mgr: mgr, gpu, provides_samples: false, out_size: 0, vis: (0, 0), full: (0, 0), ts: 0 };
+            let mut d = MfDecoder { mft, _mgr: mgr, gpu, provides_samples: false, told: Default::default(), out_size: 0, vis: (0, 0), full: (0, 0), ts: 0 };
             d.set_output()?;
             d.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             d.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
@@ -194,6 +195,10 @@ impl MfDecoder {
         let (w, h) = self.vis;
         if w == 0 || h == 0 {
             return Ok(None);
+        }
+        if !self.told.replace(true) {
+            let on_gpu = s.GetBufferByIndex(0).map(|b| b.cast::<IMFDXGIBuffer>().is_ok()).unwrap_or(false);
+            crate::log(&format!("decodificador: quadros saem {}", if on_gpu { "da memória da placa" } else { "da memória comum (decodificação na CPU)" }));
         }
         let buf = s.ConvertToContiguousBuffer()?;
         let mut data = vec![0u8; w * h * 3 / 2];

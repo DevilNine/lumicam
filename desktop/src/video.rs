@@ -90,11 +90,14 @@ enum Dec {
     Oh(Decoder),
 }
 
-/// `LUMICAM_DECODER=cpu` força o OpenH264; `mfcpu` o decodificador da Microsoft sem GPU.
+/// Padrão: decodificador da Microsoft na CPU. Medido com o celular (1080p30, 10 Mb/s) ele gasta a
+/// mesma CPU que o OpenH264, mas leva 7,7 ms por quadro em vez de 12 e usa menos RAM. Na placa de
+/// vídeo a CPU caiu pouco (~40% → ~33% de um núcleo), mas cada quadro levou 25 ms e a RAM subiu
+/// ~70 MB, então a placa só entra com `LUMICAM_DECODER=gpu`. `cpu` força o OpenH264.
 fn new_dec(allow_mf: bool) -> Option<Dec> {
     let pref = std::env::var("LUMICAM_DECODER").unwrap_or_default();
     if allow_mf && pref != "cpu" {
-        match crate::hwdec::MfDecoder::new(pref != "mfcpu") {
+        match crate::hwdec::MfDecoder::new(pref == "gpu") {
             Ok(d) => {
                 crate::log(if d.gpu { "decodificador: placa de vídeo (Media Foundation)" } else { "decodificador: Media Foundation na CPU" });
                 crate::telemetry::decoder(if d.gpu { "gpu" } else { "mf-cpu" });

@@ -96,8 +96,9 @@ Command line for scripts and shortcuts: `Lumicam.exe --cmd show|hide|pair|reconn
 - **7 looks** plus custom brightness, contrast, saturation, temperature, tint, shadows and sharpness.
 - **Auto light:** brightens a dark picture gradually and leaves a good one alone (one table lookup per pixel).
 - **LUT (.cube):** load the same look you use in Premiere, DaVinci or Photoshop (~5 ms per 1080p frame, only when on).
-- **Decoding on the graphics card:** H.264 goes through Windows' own Media Foundation decoder on the GPU's video block,
-  with OpenH264 as a fallback. On a phone-like 1080p30 10 Mb/s High-profile stream: ~4 ms of CPU per frame instead of ~22 ms.
+- **Faster decoding:** H.264 goes through Windows' own Media Foundation decoder, with OpenH264 as a fallback. Measured
+  with a phone at 1080p30 10 Mb/s: 7.7 ms per frame instead of 12 ms, same CPU, less RAM. The graphics card path exists
+  (`LUMICAM_DECODER=gpu`) but is off: it saved little CPU, doubled the time per frame and used ~70 MB more RAM.
 
 **Sound**
 - The PC's sound plays on the phone (WASAPI loopback, 48 kHz PCM). Silence is not sent.
@@ -177,7 +178,7 @@ flowchart LR
     SPK["AAudio speaker"]
   end
   subgraph PC["Windows 11 PC (Lumicam.exe, Rust)"]
-    DEC["H.264 decoder: Media Foundation on the GPU,<br/>OpenH264 fallback (own thread)"] --> FX["Effects<br/>AI cutout (ONNX), chroma key, looks"]
+    DEC["H.264 decoder: Media Foundation,<br/>OpenH264 fallback (own thread)"] --> FX["Effects<br/>AI cutout (ONNX), chroma key, looks"]
     FX --> SHM["Shared memory<br/>NV12 + BGRA"]
     SHM --> VCAM["Lumicam camera<br/>Media Foundation virtual camera (C++)"]
     VCAM --> APPS["Zoom · Teams · Discord · OBS · browser"]
