@@ -1,4 +1,4 @@
-//! Decodifica o H.264 (openh264) e escreve na câmera nativa já girada/espelhada/escalada
+//! Decodifica o H.264 (na GPU pelo Media Foundation do Windows; OpenH264 na CPU de reserva) e escreve na câmera nativa já girada/espelhada/escalada
 //! para 1920x1080 (NV12), em paralelo por faixas de linhas.
 use crate::core::Shared;
 use crate::fx::Fx;
@@ -68,6 +68,45 @@ struct Yuv {
     v: Vec<u8>,
 }
 
+impl Yuv {
+    /// NV12 (UV intercalado) -> planos separados, o formato que a conversão lê.
+    fn from_nv12(f: crate::hwdec::Nv12) -> Yuv {
+        let (w, h) = (f.w, f.h);
+        let (cw, ch) = (w / 2, h / 2);
+        let mut data = f.data;
+        let uv = data.split_off(w * h);
+        let (mut u, mut v) = (vec![0u8; cw * ch], vec![0u8; cw * ch]);
+        for (i, p) in uv.chunks_exact(2).enumerate().take(cw * ch) {
+            u[i] = p[0];
+            v[i] = p[1];
+        }
+        Yuv { w, h, ys: w, us: cw, vs: cw, y: data, u, v }
+    }
+}
+
+/// Qual decodificador está em uso.
+enum Dec {
+    Mf(crate::hwdec::MfDecoder),
+    Oh(Decoder),
+}
+
+/// `LUMICAM_DECODER=cpu` força o OpenH264; `mfcpu` o decodificador da Microsoft sem GPU.
+fn new_dec(allow_mf: bool) -> Option<Dec> {
+    let pref = std::env::var("LUMICAM_DECODER").unwrap_or_default();
+    if allow_mf && pref != "cpu" {
+        match crate::hwdec::MfDecoder::new(pref != "mfcpu") {
+            Ok(d) => {
+                crate::log(if d.gpu { "decodificador: placa de vídeo (Media Foundation)" } else { "decodificador: Media Foundation na CPU" });
+                crate::telemetry::decoder(if d.gpu { "gpu" } else { "mf-cpu" });
+                return Some(Dec::Mf(d));
+            }
+            Err(e) => crate::log(&format!("Media Foundation não abriu ({e}); usando OpenH264")),
+        }
+    }
+    crate::telemetry::decoder("openh264");
+    Decoder::new().ok().map(Dec::Oh)
+}
+
 impl YUVSource for Yuv {
     fn dimensions(&self) -> (usize, usize) {
         (self.w, self.h)
@@ -103,7 +142,11 @@ fn run(rx: Receiver<VIn>, sh: Arc<Shared>, shm: Shm) {
         let (slot, sh) = (slot.clone(), sh.clone());
         std::thread::Builder::new().name("conversao".into()).spawn(move || convert_loop(slot, sh, shm)).expect("thread de conversão");
     }
-    let mut dec = Decoder::new().ok();
+    // se o Media Foundation falhar muitas vezes seguidas, fica no OpenH264 até fechar o app
+    let mut allow_mf = true;
+    let mut mf_fails = 0u32;
+    // abre só quando chega vídeo: parado na bandeja, sem dispositivo da GPU (~40 MB a menos)
+    let mut dec: Option<Dec> = None;
     let mut buf: Vec<u8> = Vec::new();
     let mut m = Meter { t0: Some(Instant::now()), ..Default::default() };
     // diagnóstico: LUMICAM_DUMP=1 grava o H.264 recebido em %TEMP%\lumicam_dump.h264
@@ -111,25 +154,27 @@ fn run(rx: Receiver<VIn>, sh: Arc<Shared>, shm: Shm) {
     for msg in rx {
         match msg {
             VIn::Reset => {
-                dec = Decoder::new().ok();
+                dec = None;
                 buf.clear();
             }
             VIn::Frame(data) => {
+                if dec.is_none() {
+                    dec = new_dec(allow_mf);
+                }
                 if let Some(f) = dump.as_mut() {
                     use std::io::Write;
                     let _ = f.write_all(&data);
                 }
-                for nal in openh264::nal_units(&data) {
-                    decode(&mut dec, nal, &sh, &slot, &mut m);
-                }
+                feed(&mut dec, &data, &sh, &slot, &mut m, &mut allow_mf, &mut mf_fails);
             }
             VIn::Stream(chunk) => {
+                if dec.is_none() {
+                    dec = new_dec(allow_mf);
+                }
                 buf.extend_from_slice(&chunk);
                 if let Some(cut) = last_start_code(&buf) {
                     let complete: Vec<u8> = buf.drain(..cut).collect();
-                    for nal in openh264::nal_units(&complete) {
-                        decode(&mut dec, nal, &sh, &slot, &mut m);
-                    }
+                    feed(&mut dec, &complete, &sh, &slot, &mut m, &mut allow_mf, &mut mf_fails);
                 }
                 if buf.len() > 16 << 20 {
                     buf.clear();
@@ -154,8 +199,57 @@ fn run(rx: Receiver<VIn>, sh: Arc<Shared>, shm: Shm) {
     }
 }
 
-fn decode(dec: &mut Option<Decoder>, data: &[u8], sh: &Arc<Shared>, slot: &Slot, m: &mut Meter) {
-    let Some(d) = dec.as_mut() else { return };
+fn feed(dec: &mut Option<Dec>, data: &[u8], sh: &Arc<Shared>, slot: &Slot, m: &mut Meter, allow_mf: &mut bool, fails: &mut u32) {
+    match dec {
+        Some(Dec::Mf(d)) => {
+            m.pkts += 1;
+            let t = Instant::now();
+            match d.decode(data) {
+                Ok(frames) => {
+                    m.dec_us += t.elapsed().as_micros() as u64;
+                    *fails = 0;
+                    if frames.is_empty() {
+                        m.none += 1;
+                    }
+                    for f in frames {
+                        m.ok += 1;
+                        deliver(Yuv::from_nv12(f), sh, slot);
+                    }
+                }
+                Err(e) => {
+                    m.dec_us += t.elapsed().as_micros() as u64;
+                    if m.err == 0 {
+                        crate::log(&format!("erro do Media Foundation: {e}"));
+                    }
+                    m.err += 1;
+                    *fails += 1;
+                    sh.need_key.store(true, Ordering::Relaxed);
+                    if *fails >= 30 {
+                        crate::log("Media Foundation falhou 30 vezes seguidas; trocando para o OpenH264");
+                        *allow_mf = false;
+                        *dec = new_dec(false);
+                    }
+                }
+            }
+        }
+        Some(Dec::Oh(d)) => {
+            for nal in openh264::nal_units(data) {
+                decode(d, nal, sh, slot, m);
+            }
+        }
+        None => {}
+    }
+}
+
+fn deliver(f: Yuv, sh: &Arc<Shared>, slot: &Slot) {
+    sh.src_size.store(((f.w as u64) << 32) | f.h as u64, Ordering::Relaxed);
+    if slot.frame.lock().unwrap().replace(f).is_some() {
+        slot.replaced.fetch_add(1, Ordering::Relaxed);
+    }
+    slot.cv.notify_one();
+}
+
+fn decode(d: &mut Decoder, data: &[u8], sh: &Arc<Shared>, slot: &Slot, m: &mut Meter) {
     m.pkts += 1;
     let t = Instant::now();
     let r = d.decode(data);
@@ -166,11 +260,7 @@ fn decode(dec: &mut Option<Decoder>, data: &[u8], sh: &Arc<Shared>, slot: &Slot,
             let f = Yuv { w, h, ys, us, vs, y: yuv.y()[..ys * h].to_vec(), u: yuv.u()[..us * h.div_ceil(2)].to_vec(), v: yuv.v()[..vs * h.div_ceil(2)].to_vec() };
             m.dec_us += t.elapsed().as_micros() as u64;
             m.ok += 1;
-            sh.src_size.store(((w as u64) << 32) | h as u64, Ordering::Relaxed);
-            if slot.frame.lock().unwrap().replace(f).is_some() {
-                slot.replaced.fetch_add(1, Ordering::Relaxed);
-            }
-            slot.cv.notify_one();
+            deliver(f, sh, slot);
         }
         Ok(None) => {
             m.dec_us += t.elapsed().as_micros() as u64;
@@ -339,6 +429,40 @@ pub fn convert(src: &impl YUVSource, rot: u32, mirror: bool, nv12: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Caminho inteiro do app: H.264 -> Media Foundation -> NV12 -> planos -> vaga da conversão.
+    #[test]
+    fn media_foundation_feeds_the_converter() {
+        use openh264::encoder::{BitRate, Encoder, EncoderConfig};
+        let (w, h) = (1280usize, 720usize);
+        let cfg = EncoderConfig::new().skip_frames(false).bitrate(BitRate::from_bps(6_000_000));
+        let mut enc = Encoder::with_api_config(openh264::OpenH264API::from_source(), cfg).unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let sh = Arc::new(Shared::new(crate::config::AppConfig::default(), tx));
+        let slot = Slot::default();
+        let mut m = Meter::default();
+        let (mut allow, mut fails) = (true, 0);
+        let mut dec = new_dec(true);
+        assert!(matches!(dec, Some(Dec::Mf(_))), "Media Foundation não abriu");
+        let mut last_y = vec![];
+        for i in 0..10 {
+            let mut yuv = vec![128u8; w * h * 3 / 2];
+            for (k, p) in yuv[..w * h].iter_mut().enumerate() {
+                *p = (16 + (k % w + i * 10) % 200) as u8;
+            }
+            let buf = openh264::formats::YUVBuffer::from_vec(yuv, w, h);
+            last_y = buf.y().to_vec();
+            let au = enc.encode(&buf).unwrap().to_vec();
+            feed(&mut dec, &au, &sh, &slot, &mut m, &mut allow, &mut fails);
+        }
+        assert_eq!(m.err, 0);
+        assert!(m.ok >= 9, "só {} quadros", m.ok);
+        let f = slot.frame.lock().unwrap().take().expect("nenhum quadro chegou à conversão");
+        assert_eq!((f.w, f.h, f.us), (w, h, w / 2));
+        let diff = f.y.iter().zip(&last_y).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap();
+        assert!(diff < 40, "imagem diferente (maior diferença {diff})");
+        assert!(f.u.iter().all(|&u| (120..=136).contains(&u)), "cor errada no U");
+    }
 
     struct Img {
         w: usize,

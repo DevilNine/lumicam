@@ -37,6 +37,11 @@ pub struct AppConfig {
     pub zoom: f32,
     pub exposure: i32,
     pub torch: bool,
+    /// exposição e foco pelo rosto (no celular)
+    pub cam_face: bool,
+    pub cam_framing: bool,
+    pub cam_stabilize: bool,
+    pub cam_bokeh: bool,
     pub adb_ip: String,
     /// som do PC tocando no celular
     pub audio_enabled: bool,
@@ -71,6 +76,10 @@ impl Default for AppConfig {
             zoom: 1.0,
             exposure: 0,
             torch: false,
+            cam_face: false,
+            cam_framing: false,
+            cam_stabilize: false,
+            cam_bokeh: false,
             adb_ip: String::new(),
             audio_enabled: false,
             audio_mode: Default::default(),

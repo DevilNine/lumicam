@@ -1,6 +1,6 @@
 [package]
 name = "lumicam"
-version = "2.1.5"  # só o app do PC; o APK segue 2.1.0
+version = "2.2.0"  # só o app do PC; o APK segue a versão do workspace
 edition.workspace = true
 license.workspace = true
 publish = false
@@ -39,6 +39,15 @@ windows-sys = { version = "0.60", features = [
   "Win32_System_Registry",
 ] }
 wasapi = "0.28"
+# decodificador H.264 do Windows (Media Foundation) na GPU; a mesma versão que o wasapi já usa
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Media_MediaFoundation",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_System_Com",
+] }
 egui-phosphor = "0.10.0"
 rfd = "0.15"
 

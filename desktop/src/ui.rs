@@ -948,7 +948,7 @@ impl App {
         }
 
         if st.live_ok || cfg.mode == Mode::Wifi {
-            let any = cur.max_zoom > 1.01 || cur.ev_max > cur.ev_min || cur.flash;
+            let any = cur.max_zoom > 1.01 || cur.ev_max > cur.ev_min || cur.flash || cur.face || cur.framing || cur.stabilize || cur.bokeh;
             if any {
                 section(ui, false, ic::APERTURE, t("cam.controls"));
             }
@@ -974,6 +974,35 @@ impl App {
                 if toggle_row(ui, t("cam.torch"), None, &mut on) {
                     self.sh.update_cfg(|c| c.torch = on);
                     self.sh.send(Cmd::Live(LiveCfg { torch: Some(on), ..Default::default() }));
+                }
+            }
+            // recursos do próprio celular: só aparecem se a câmera escolhida tiver
+            if cur.face {
+                let mut on = cfg.cam_face;
+                if toggle_row(ui, t("cam.face"), Some(t("cam.face_tip")), &mut on) {
+                    self.sh.update_cfg(|c| c.cam_face = on);
+                    self.sh.send(Cmd::Live(LiveCfg { face: Some(on), ..Default::default() }));
+                }
+            }
+            if cur.framing {
+                let mut on = cfg.cam_framing;
+                if toggle_row(ui, t("cam.framing"), Some(t("cam.framing_tip")), &mut on) {
+                    self.sh.update_cfg(|c| c.cam_framing = on);
+                    self.sh.send(Cmd::Live(LiveCfg { framing: Some(on), ..Default::default() }));
+                }
+            }
+            if cur.bokeh {
+                let mut on = cfg.cam_bokeh;
+                if toggle_row(ui, t("cam.bokeh"), Some(t("cam.bokeh_tip")), &mut on) {
+                    self.sh.update_cfg(|c| c.cam_bokeh = on);
+                    self.sh.send(Cmd::Live(LiveCfg { bokeh: Some(on), ..Default::default() }));
+                }
+            }
+            if cur.stabilize {
+                let mut on = cfg.cam_stabilize;
+                if toggle_row(ui, t("cam.stabilize"), Some(t("cam.stabilize_tip")), &mut on) {
+                    self.sh.update_cfg(|c| c.cam_stabilize = on);
+                    self.sh.send(Cmd::Live(LiveCfg { stabilize: Some(on), ..Default::default() }));
                 }
             }
         }
@@ -1063,6 +1092,31 @@ impl App {
                 }
             });
         });
+        let mut auto = fx.auto_light;
+        if toggle_row(ui, t("fx.auto_light"), Some(t("fx.auto_light_tip")), &mut auto) {
+            self.set_fx(true, |c| c.auto_light = auto);
+        }
+        row(ui, t("fx.lut"), Some(t("fx.lut_tip")), |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !fx.lut.is_empty() && ui.add(quiet(t("fx.lut_remove").to_string())).clicked() {
+                    self.set_fx(true, |c| c.lut.clear());
+                }
+                if ui.add(secondary(with_icon(ic::FOLDER_OPEN, t("fx.pick_lut")))).clicked() {
+                    if let Some(p) = rfd::FileDialog::new().add_filter("LUT", &["cube"]).pick_file() {
+                        let p = p.display().to_string();
+                        self.set_fx(true, |c| c.lut = p);
+                    }
+                }
+            });
+        });
+        if !fx.lut.is_empty() {
+            hint(ui, &std::path::Path::new(&fx.lut).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+            let mut st = fx.lut_strength;
+            let r = slider_row(ui, t("fx.lut_strength"), None, format!("{:.0}%", st * 100.0), egui::Slider::new(&mut st, 0.0..=1.0));
+            if r.changed() || r.drag_stopped() {
+                self.set_fx(r.drag_stopped() || !r.dragged(), |c| c.lut_strength = st);
+            }
+        }
 
         section(ui, false, ic::USER_FOCUS, t("fx.background"));
         let mut bg = fx.bg;

@@ -134,6 +134,22 @@ const REQ_VSTAB: u32 = 0x10011;
 const REQ_ZOOM_RATIO: u32 = 0x1002F;
 const REQ_FLASH_MODE: u32 = 0x40002;
 const REQ_CROP: u32 = 0xD0000;
+// valores conferidos no NdkCameraMetadataTags.h do NDK 28
+const SCENE_MODES: u32 = 0x10019; // ACAMERA_CONTROL_AVAILABLE_SCENE_MODES
+const VSTAB_MODES: u32 = 0x1001A; // ACAMERA_CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES
+const EXT_SCENE_MAX_SIZES: u32 = 0x1002B; // ACAMERA_CONTROL_AVAILABLE_EXTENDED_SCENE_MODE_MAX_SIZES
+const AUTOFRAMING_AVAILABLE: u32 = 0x10038; // ACAMERA_CONTROL_AUTOFRAMING_AVAILABLE (Android 14)
+const OIS_MODES: u32 = 0x90003; // ACAMERA_LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION
+const REQ_CONTROL_MODE: u32 = 0x1000F;
+const REQ_SCENE_MODE: u32 = 0x10010;
+const REQ_EXT_SCENE: u32 = 0x1002D;
+const REQ_AUTOFRAMING: u32 = 0x10037;
+const REQ_OIS: u32 = 0x80004;
+const CONTROL_AUTO: u8 = 1;
+const CONTROL_SCENE: u8 = 2;
+const CONTROL_EXT_SCENE: u8 = 4;
+const SCENE_FACE_PRIORITY: u8 = 1;
+const EXT_BOKEH_CONTINUOUS: u8 = 2;
 
 const FMT_PRIVATE: i32 = 0x22;
 const TEMPLATE_RECORD: i32 = 3;
@@ -175,6 +191,13 @@ pub struct CamExtra {
     pub active: [i32; 4],
     pub has_zoom_ratio: bool,
     pub af_video: bool,
+    /// modo de cena "prioridade de rosto"
+    pub face_scene: bool,
+    pub autoframing: bool,
+    pub ois: bool,
+    pub eis: bool,
+    /// desfoque contínuo do fabricante, até este tamanho de vídeo (0 = não tem)
+    pub bokeh_max: (i32, i32),
 }
 
 /// Lista as câmeras e o que cada uma suporta. Não precisa da permissão de câmera.
@@ -221,10 +244,20 @@ pub fn query_cameras() -> Vec<(CamInfo, CamExtra)> {
                 let ev_step = if step.len() == 2 && step[1] != 0 { step[0] as f32 / step[1] as f32 } else { 0.0 };
                 let flash = u8s(meta, FLASH_AVAILABLE).first().copied().unwrap_or(0) == 1;
                 let a = i32s(meta, ACTIVE_ARRAY);
+                let bokeh_max = i32s(meta, EXT_SCENE_MAX_SIZES)
+                    .chunks_exact(3)
+                    .find(|c| c[0] == EXT_BOKEH_CONTINUOUS as i32)
+                    .map(|c| (c[1], c[2]))
+                    .unwrap_or((0, 0));
                 let extra = CamExtra {
                     active: if a.len() == 4 { [a[0], a[1], a[2], a[3]] } else { [0; 4] },
                     has_zoom_ratio: zr.len() == 2,
                     af_video: u8s(meta, AF_MODES).contains(&AF_CONTINUOUS_VIDEO),
+                    face_scene: u8s(meta, SCENE_MODES).contains(&SCENE_FACE_PRIORITY),
+                    autoframing: u8s(meta, AUTOFRAMING_AVAILABLE).first() == Some(&1),
+                    ois: u8s(meta, OIS_MODES).contains(&1),
+                    eis: u8s(meta, VSTAB_MODES).contains(&1),
+                    bokeh_max,
                 };
                 out.push((
                     CamInfo {
@@ -238,6 +271,11 @@ pub fn query_cameras() -> Vec<(CamInfo, CamExtra)> {
                         ev_max: ev.get(1).copied().unwrap_or(0),
                         ev_step,
                         flash,
+                        face: extra.face_scene,
+                        framing: extra.autoframing,
+                        stabilize: extra.ois || extra.eis,
+                        // 1080p ou mais (o tamanho real é conferido ao começar)
+                        bokeh: extra.bokeh_max.0 * extra.bokeh_max.1 >= 1920 * 1080,
                     },
                     extra,
                 ));
@@ -475,8 +513,11 @@ impl CamStream {
                 let af = [AF_CONTINUOUS_VIDEO];
                 ACaptureRequest_setEntry_u8(raw.request, REQ_AF_MODE, 1, af.as_ptr());
             }
-            let off = [0u8];
-            ACaptureRequest_setEntry_u8(raw.request, REQ_VSTAB, 1, off.as_ptr());
+            let mut extra = extra.clone();
+            // o desfoque do fabricante só vale se aguentar o tamanho pedido
+            if extra.bokeh_max.0 < cfg.width as i32 || extra.bokeh_max.1 < cfg.height as i32 {
+                extra.bokeh_max = (0, 0);
+            }
             apply_live(raw.request, &extra, &live);
 
             let r = ACameraDevice_createCaptureSession(raw.device, raw.container, &*ses_cb, &mut raw.session);
@@ -570,6 +611,10 @@ impl CamStream {
         if upd.zoom.is_some() { live.zoom = upd.zoom; }
         if upd.exposure.is_some() { live.exposure = upd.exposure; }
         if upd.torch.is_some() { live.torch = upd.torch; }
+        if upd.face.is_some() { live.face = upd.face; }
+        if upd.framing.is_some() { live.framing = upd.framing; }
+        if upd.stabilize.is_some() { live.stabilize = upd.stabilize; }
+        if upd.bokeh.is_some() { live.bokeh = upd.bokeh; }
         let raw = self.raw.lock().unwrap();
         unsafe {
             if let Some(b) = upd.bitrate {
@@ -578,7 +623,8 @@ impl CamStream {
                 self.ctl.target.store(b, Ordering::Relaxed);
                 self.ctl.bitrate.store(b, Ordering::Relaxed);
             }
-            if upd.zoom.is_some() || upd.exposure.is_some() || upd.torch.is_some() {
+            let cam = upd.zoom.is_some() || upd.exposure.is_some() || upd.torch.is_some();
+            if cam || upd.face.is_some() || upd.framing.is_some() || upd.stabilize.is_some() || upd.bokeh.is_some() {
                 apply_live(raw.request, &self.extra, &live);
                 let mut req = raw.request;
                 ACameraCaptureSession_setRepeatingRequest(raw.session, std::ptr::null_mut(), 1, &mut req, std::ptr::null_mut());
@@ -606,6 +652,32 @@ unsafe fn apply_live(req: *mut ACaptureRequest, extra: &CamExtra, live: &LiveCfg
     ACaptureRequest_setEntry_i32(req, REQ_AE_COMP, 1, ev.as_ptr());
     let fl = [if live.torch.unwrap_or(false) { 2u8 } else { 0u8 }];
     ACaptureRequest_setEntry_u8(req, REQ_FLASH_MODE, 1, fl.as_ptr());
+    // modo de controle: desfoque do fabricante > prioridade de rosto > automático
+    let bokeh = live.bokeh.unwrap_or(false) && extra.bokeh_max.0 > 0;
+    let face = live.face.unwrap_or(false) && extra.face_scene;
+    let (mode, scene, ext) = if bokeh {
+        (CONTROL_EXT_SCENE, 0u8, EXT_BOKEH_CONTINUOUS)
+    } else if face {
+        (CONTROL_SCENE, SCENE_FACE_PRIORITY, 0)
+    } else {
+        (CONTROL_AUTO, 0, 0)
+    };
+    ACaptureRequest_setEntry_u8(req, REQ_CONTROL_MODE, 1, [mode].as_ptr());
+    if extra.face_scene {
+        ACaptureRequest_setEntry_u8(req, REQ_SCENE_MODE, 1, [scene].as_ptr());
+    }
+    if extra.bokeh_max.0 > 0 {
+        ACaptureRequest_setEntry_u8(req, REQ_EXT_SCENE, 1, [ext].as_ptr());
+    }
+    if extra.autoframing {
+        ACaptureRequest_setEntry_u8(req, REQ_AUTOFRAMING, 1, [live.framing.unwrap_or(false) as u8].as_ptr());
+    }
+    // estabilização: desligada por padrão (no tripé ela só corta a imagem e atrasa)
+    let st = live.stabilize.unwrap_or(false);
+    ACaptureRequest_setEntry_u8(req, REQ_VSTAB, 1, [(st && extra.eis) as u8].as_ptr());
+    if extra.ois {
+        ACaptureRequest_setEntry_u8(req, REQ_OIS, 1, [st as u8].as_ptr());
+    }
 }
 
 unsafe fn close_raw(raw: &mut Raw) {

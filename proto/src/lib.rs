@@ -284,6 +284,18 @@ pub struct LiveCfg {
     pub torch: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bitrate: Option<u32>,
+    /// exposição, foco e branco guiados pelo rosto (modo de cena "prioridade de rosto")
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face: Option<bool>,
+    /// enquadramento automático do próprio Android (14+, se o celular tiver)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framing: Option<bool>,
+    /// estabilização óptica e digital (para celular na mão; no tripé, deixe desligada)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stabilize: Option<bool>,
+    /// desfoque de fundo feito pela câmera do celular (se tiver): o PC não gasta nada
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bokeh: Option<bool>,
 }
 
 /// Áudio do PC tocando no celular (o celular vira caixa de som).
@@ -332,6 +344,15 @@ pub struct CamInfo {
     /// passo da exposição em EV (ex.: 1/6)
     pub ev_step: f32,
     pub flash: bool,
+    /// o que a câmera sabe fazer sozinha (APK antigo não manda: tudo falso)
+    #[serde(default)]
+    pub face: bool,
+    #[serde(default)]
+    pub framing: bool,
+    #[serde(default)]
+    pub stabilize: bool,
+    #[serde(default)]
+    pub bokeh: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]

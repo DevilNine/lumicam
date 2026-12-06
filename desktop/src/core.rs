@@ -200,7 +200,16 @@ pub fn stream_cfg(c: &AppConfig) -> StreamCfg {
 }
 
 pub fn live_cfg(c: &AppConfig) -> LiveCfg {
-    LiveCfg { zoom: Some(c.zoom), exposure: Some(c.exposure), torch: Some(c.torch), bitrate: None }
+    LiveCfg {
+        zoom: Some(c.zoom),
+        exposure: Some(c.exposure),
+        torch: Some(c.torch),
+        bitrate: None,
+        face: Some(c.cam_face),
+        framing: Some(c.cam_framing),
+        stabilize: Some(c.cam_stabilize),
+        bokeh: Some(c.cam_bokeh),
+    }
 }
 
 pub fn spawn(sh: Arc<Shared>, rx: Receiver<Cmd>, vtx: SyncSender<VIn>) {

@@ -47,6 +47,12 @@ pub fn frame() {
     }
 }
 
+/// nome do decodificador em uso (gpu, mf-cpu, openh264)
+static DECODER: Mutex<&'static str> = Mutex::new("");
+pub fn decoder(name: &'static str) {
+    *DECODER.lock().unwrap() = name;
+}
+
 pub fn decode_us(avg: u32) {
     DEC_US.store(avg, Ordering::Relaxed);
 }
@@ -282,7 +288,7 @@ pub fn report(sh: &Shared) -> String {
             let _ = writeln!(r, "- FPS recebido do celular: média {:.1}", s.fps_in_sum / n);
             let _ = writeln!(r, "- Quadros pulados no PC: {}", s.pc_drops);
             let _ = writeln!(r, "- Congelamentos (pausa acima de {FREEZE_MS} ms): {}, o pior de {} ms", s.freezes, s.worst_freeze_ms);
-            let _ = writeln!(r, "- Decodificar: {:.1} ms por pacote (média)", s.dec_sum_us as f32 / n / 1000.0);
+            let _ = writeln!(r, "- Decodificar: {:.1} ms por pacote (média), decodificador {}", s.dec_sum_us as f32 / n / 1000.0, *DECODER.lock().unwrap());
             let _ = writeln!(r, "- Efeitos: {:.1} ms por quadro (média)", s.fx_sum_us as f32 / n / 1000.0);
             let _ = writeln!(r, "- CPU do Lumicam (100% = um núcleo): média {:.0}%, pico {:.0}%", s.cpu_sum / n, s.cpu_max);
         }

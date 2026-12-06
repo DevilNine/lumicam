@@ -136,6 +136,12 @@ pub struct FxConfig {
     pub key_softness: f32,
     /// 0..1: aperta a borda do recorte da IA
     pub edge: f32,
+    /// ganho e gama automáticos pelo brilho do meio da imagem
+    pub auto_light: bool,
+    /// LUT .cube (vazio = nenhuma)
+    pub lut: String,
+    /// 0..1
+    pub lut_strength: f32,
 }
 
 impl Default for FxConfig {
@@ -153,6 +159,9 @@ impl Default for FxConfig {
             key_tolerance: 0.35,
             key_softness: 0.25,
             edge: 0.5,
+            auto_light: false,
+            lut: String::new(),
+            lut_strength: 1.0,
         }
     }
 }
@@ -163,13 +172,13 @@ impl FxConfig {
     }
     pub fn active(&self) -> bool {
         let c = self.color();
-        !c.is_identity() || c.sharpness > 0.01 || self.bg != Bg::None
+        !c.is_identity() || c.sharpness > 0.01 || self.bg != Bg::None || self.auto_light || !self.lut.is_empty()
     }
 }
 
 // ---- cor (BT.601, faixa limitada, igual ao resto do app) -------------------------------------
 
-fn rgb_to_yuv(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
+pub(crate) fn rgb_to_yuv(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
     let (r, g, b) = (r as i32, g as i32, b as i32);
     let y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
     let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
@@ -267,7 +276,43 @@ struct SegShared {
 pub struct Segmenter {
     sh: Arc<SegShared>,
     pub error: Option<String>,
+    /// miniatura 64x36 do Y do último quadro entregue à IA
+    thumb: Vec<u8>,
+    last_feed: Option<std::time::Instant>,
 }
+
+/// Miniatura 64x36 do Y (média de algumas amostras por célula): barata e sem ruído do sensor.
+const TW: usize = 64;
+const TH: usize = 36;
+fn thumb(yp: &[u8]) -> Vec<u8> {
+    let (cw, ch) = (W / TW, H / TH);
+    let mut t = vec![0u8; TW * TH];
+    for ty in 0..TH {
+        for tx in 0..TW {
+            let mut acc = 0u32;
+            for dy in (0..ch).step_by(6) {
+                for dx in (0..cw).step_by(6) {
+                    acc += yp[(ty * ch + dy) * W + tx * cw + dx] as u32;
+                }
+            }
+            t[ty * TW + tx] = (acc / (ch.div_ceil(6) * cw.div_ceil(6)) as u32) as u8;
+        }
+    }
+    t
+}
+
+/// Diferença média entre duas miniaturas (0..255).
+fn thumb_diff(a: &[u8], b: &[u8]) -> f32 {
+    if a.len() != b.len() {
+        return 255.0;
+    }
+    a.iter().zip(b).map(|(x, y)| (*x as i32 - *y as i32).unsigned_abs()).sum::<u32>() as f32 / a.len() as f32
+}
+
+/// A IA roda de novo quando a imagem mexeu (no máximo 20x por segundo) ou, parada, 1x por segundo.
+const MOVE_DIFF: f32 = 1.5;
+const MOVE_MS: u128 = 50;
+const STILL_MS: u128 = 1000;
 
 impl Segmenter {
     fn start() -> Segmenter {
@@ -289,6 +334,8 @@ impl Segmenter {
                     }
                 };
                 let mut smooth = vec![1.0f32; MW * MH];
+                // brilho da entrada anterior: diz onde a imagem mexeu
+                let mut prev_l: Vec<f32> = Vec::new();
                 loop {
                     let inp = {
                         let g = s2.input.lock().unwrap();
@@ -300,6 +347,7 @@ impl Segmenter {
                     };
                     let t = std::time::Instant::now();
                     use tract_onnx::prelude::*;
+                    let luma: Vec<f32> = (0..MW * MH).map(|k| 0.299 * inp[k] + 0.587 * inp[MW * MH + k] + 0.114 * inp[2 * MW * MH + k]).collect();
                     let Ok(tensor) = tract_ndarray::Array4::from_shape_vec((1, 3, MH, MW), inp) else { continue };
                     let out = match plan.run(tvec!(Tensor::from(tensor).into())) {
                         Ok(o) => o,
@@ -313,10 +361,13 @@ impl Segmenter {
                     if a.len() != MW * MH {
                         continue;
                     }
-                    // suaviza no tempo: tira o tremido da borda sem deixar rastro
-                    for (s, v) in smooth.iter_mut().zip(&a) {
-                        *s = *s * 0.4 + v * 0.6;
+                    // suaviza no tempo, mais onde a imagem ficou parada (tira o tremido da borda) e
+                    // quase nada onde ela mexeu (a máscara acompanha o movimento sem rastro)
+                    let k = adaptive_k(&luma, &prev_l);
+                    for ((s, v), k) in smooth.iter_mut().zip(&a).zip(&k) {
+                        *s += (v - *s) * k;
                     }
+                    prev_l = luma;
                     // desfoque 3x3 na máscara: some com os degraus quando ela é ampliada para 1080p
                     let mut m = vec![0u8; MW * MH];
                     for y in 0..MH {
@@ -337,11 +388,20 @@ impl Segmenter {
             })
             .ok();
         let error = erx.recv().ok().flatten();
-        Segmenter { sh, error }
+        Segmenter { sh, error, thumb: Vec::new(), last_feed: None }
     }
 
-    fn feed(&self, nv12: &[u8]) {
+    /// Entrega o quadro à IA se valer a pena. Devolve se entregou.
+    fn feed(&mut self, nv12: &[u8]) -> bool {
         let (yp, uv) = nv12.split_at(W * H);
+        let t = thumb(yp);
+        let since = self.last_feed.map(|l| l.elapsed().as_millis()).unwrap_or(u128::MAX);
+        let moved = thumb_diff(&t, &self.thumb) >= MOVE_DIFF;
+        if !(since >= STILL_MS || (moved && since >= MOVE_MS)) {
+            return false;
+        }
+        self.thumb = t;
+        self.last_feed = Some(std::time::Instant::now());
         let mut v = vec![0f32; 3 * MW * MH];
         let (r, rest) = v.split_at_mut(MW * MH);
         let (g, b) = rest.split_at_mut(MW * MH);
@@ -359,6 +419,7 @@ impl Segmenter {
         }
         *self.sh.input.lock().unwrap() = Some(v);
         self.sh.cv.notify_one();
+        true
     }
 
     fn mask(&self) -> Vec<u8> {
@@ -377,6 +438,28 @@ impl Drop for Segmenter {
     }
 }
 
+/// Peso do quadro novo por pixel da máscara: 0,3 onde a imagem não mudou, até 1 onde mudou
+/// (maior diferença na vizinhança 3x3, para a borda que anda contar como movimento).
+fn adaptive_k(l: &[f32], prev: &[f32]) -> Vec<f32> {
+    if prev.len() != l.len() {
+        return vec![1.0; l.len()];
+    }
+    let d: Vec<f32> = l.iter().zip(prev).map(|(a, b)| (a - b).abs()).collect();
+    let mut k = vec![0f32; l.len()];
+    for y in 0..MH {
+        for x in 0..MW {
+            let mut m = 0f32;
+            for yy in y.saturating_sub(1)..(y + 2).min(MH) {
+                for xx in x.saturating_sub(1)..(x + 2).min(MW) {
+                    m = m.max(d[yy * MW + xx]);
+                }
+            }
+            k[y * MW + x] = (0.3 + m * 10.0).min(1.0);
+        }
+    }
+    k
+}
+
 // ---- estado dos efeitos (vive na thread de vídeo) -----------------------------------------------
 
 pub struct Fx {
@@ -385,6 +468,9 @@ pub struct Fx {
     seg: Option<Segmenter>,
     bg_img: Option<(String, Vec<u8>)>,
     small: Vec<u8>,
+    auto: crate::look::AutoLight,
+    /// LUT carregada: (caminho, tabela ou erro)
+    cube: Option<(String, Result<crate::look::Cube, String>)>,
     pub stats: Arc<FxStats>,
 }
 
@@ -399,7 +485,7 @@ pub struct FxStats {
 
 impl Fx {
     pub fn new(stats: Arc<FxStats>) -> Fx {
-        Fx { luts: None, scratch: Vec::new(), seg: None, bg_img: None, small: Vec::new(), stats }
+        Fx { luts: None, scratch: Vec::new(), seg: None, bg_img: None, small: Vec::new(), auto: Default::default(), cube: None, stats }
     }
 
     /// Aplica os efeitos no NV12 (in-place).
@@ -412,19 +498,43 @@ impl Fx {
         }
         let t = std::time::Instant::now();
         let c = cfg.color();
-        if !c.is_identity() {
+        // luz automática primeiro (acerta a exposição), depois o visual escolhido
+        let auto = if cfg.auto_light { Some(self.auto.step(nv12)) } else { None };
+        if !c.is_identity() || auto.is_some() {
             if self.luts.as_ref().map(|l| l.key != c).unwrap_or(true) {
                 self.luts = Some(build_luts(&c));
             }
             let l = self.luts.as_ref().unwrap();
-            let (yp, uv) = nv12.split_at_mut(W * H);
-            yp.par_chunks_mut(W * 8).for_each(|r| r.iter_mut().for_each(|p| *p = l.y[*p as usize]));
-            uv.par_chunks_mut(W * 8).for_each(|r| {
-                for p in r.chunks_exact_mut(2) {
-                    p[0] = l.u[p[0] as usize];
-                    p[1] = l.v[p[1] as usize];
+            let mut ylut = l.y;
+            if let Some(a) = auto {
+                for (i, o) in ylut.iter_mut().enumerate() {
+                    *o = l.y[a[i] as usize];
                 }
-            });
+            }
+            let (yp, uv) = nv12.split_at_mut(W * H);
+            yp.par_chunks_mut(W * 8).for_each(|r| r.iter_mut().for_each(|p| *p = ylut[*p as usize]));
+            if !c.is_identity() {
+                uv.par_chunks_mut(W * 8).for_each(|r| {
+                    for p in r.chunks_exact_mut(2) {
+                        p[0] = l.u[p[0] as usize];
+                        p[1] = l.v[p[1] as usize];
+                    }
+                });
+            }
+        }
+        if !cfg.lut.is_empty() {
+            if self.cube.as_ref().map(|c| c.0 != cfg.lut).unwrap_or(true) {
+                let r = crate::look::load_cube(&cfg.lut);
+                if let Err(e) = &r {
+                    crate::log(&format!("LUT .cube não carregou: {e}"));
+                }
+                self.cube = Some((cfg.lut.clone(), r));
+            }
+            if let Some((_, Ok(cube))) = &self.cube {
+                cube.apply(nv12, cfg.lut_strength);
+            }
+        } else {
+            self.cube = None;
         }
         if c.sharpness > 0.01 {
             self.sharpen(nv12, c.sharpness);
@@ -467,7 +577,7 @@ impl Fx {
                     *self.stats.error.lock().unwrap() = s.error.clone().unwrap_or_default();
                     self.seg = Some(s);
                 }
-                let s = self.seg.as_ref().unwrap();
+                let s = self.seg.as_mut().unwrap();
                 if s.error.is_some() {
                     return;
                 }
@@ -494,6 +604,12 @@ impl Fx {
                 })
                 .collect()
         });
+        // light wrap: a luz do fundo vaza um pouco sobre a borda da pessoa (some o "recortado e
+        // colado"); só na qualidade alta e com fundo desfocado ou imagem
+        let wrap: Option<Vec<u8>> = match (&alpha, cfg.quality, cfg.bg) {
+            (Some(al), CutQuality::High, Bg::Blur | Bg::Image) => Some(light_wrap(al)),
+            _ => None,
+        };
         // fundo em NV12 pequeno (1/4) para o desfoque, ou a imagem/cor
         let bg_y_uv: BgSrc = match cfg.bg {
             Bg::Blur => {
@@ -537,7 +653,8 @@ impl Fx {
                         (((d - tol) / soft).clamp(0.0, 1.0) * 255.0) as i32
                     }
                 };
-                if a >= 255 {
+                let lw = wrap.as_ref().map(|w| w[j * HW + xb] as i32).unwrap_or(0);
+                if a >= 255 && lw == 0 {
                     continue;
                 }
                 let (by, bu, bv): ([u8; 4], u8, u8) = match bg_y_uv {
@@ -557,10 +674,11 @@ impl Fx {
                     _ => ([16; 4], 128, 128),
                 };
                 let mix = |f: u8, b: u8| ((f as i32 * a + b as i32 * (255 - a)) / 255) as u8;
-                yrows[2 * xb] = mix(yrows[2 * xb], by[0]);
-                yrows[2 * xb + 1] = mix(yrows[2 * xb + 1], by[1]);
-                yrows[W + 2 * xb] = mix(yrows[W + 2 * xb], by[2]);
-                yrows[W + 2 * xb + 1] = mix(yrows[W + 2 * xb + 1], by[3]);
+                let wr = |f: u8, b: u8| ((f as i32 * (255 - lw) + b as i32 * lw) / 255) as u8;
+                for (k, o) in [2 * xb, 2 * xb + 1, W + 2 * xb, W + 2 * xb + 1].into_iter().enumerate() {
+                    yrows[o] = mix(wr(yrows[o], by[k]), by[k]);
+                }
+                let (u, v) = (wr(u, bu), wr(v, bv));
                 // no chroma key, a borda verde que sobra na pessoa vira cinza (tira o "vazamento")
                 let (fu, fv) = if mask.is_none() && a > 0 {
                     let k = (255 - a) as f32 / 255.0;
@@ -635,6 +753,33 @@ impl Fx {
         });
         self.small = s;
     }
+}
+
+/// Quanto do fundo vaza em cada ponto da pessoa (0..~115): fundo em volta (caixa de raio 2
+/// em 1/4 da resolução = ~8 px na imagem) vezes o quanto o ponto é pessoa. O desfoque é feito
+/// em 480x270 (um quarto do trabalho) e lido de volta em meia resolução.
+fn light_wrap(alpha: &[u8]) -> Vec<u8> {
+    let (qw, qh) = (HW / 2, HH / 2);
+    let inv: Vec<f32> = (0..qw * qh)
+        .into_par_iter()
+        .map(|i| {
+            let (x, y) = (i % qw * 2, i / qw * 2);
+            let s = alpha[y * HW + x] as u32 + alpha[y * HW + x + 1] as u32 + alpha[(y + 1) * HW + x] as u32 + alpha[(y + 1) * HW + x + 1] as u32;
+            1.0 - s as f32 / (4.0 * 255.0)
+        })
+        .collect();
+    let b = box_blur(inv, qw, qh, 2);
+    alpha
+        .par_iter()
+        .enumerate()
+        .map(|(i, &a)| {
+            if a == 0 {
+                return 0;
+            }
+            let (x, y) = ((i % HW / 2).min(qw - 1), (i / HW / 2).min(qh - 1));
+            (b[y * qw + x] * (a as f32 / 255.0) * 0.45 * 255.0) as u8
+        })
+        .collect()
 }
 
 /// Meia resolução: um valor por bloco 2x2 do NV12 (bate 1:1 com o laço que mistura o fundo).
@@ -795,9 +940,78 @@ fn load_bg(path: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
+    fn test_frame(shift: usize) -> Vec<u8> {
+        let mut f = vec![128u8; W * H * 3 / 2];
+        for y in 0..H {
+            for x in 0..W {
+                let person = (x as isize - 960 - shift as isize).abs() < 300 && y > 200;
+                f[y * W + x] = if person { 180 } else { (40 + (x / 40 + y / 40) % 2 * 60) as u8 };
+            }
+        }
+        f
+    }
+
+    #[test]
+    fn ai_runs_only_when_image_moves() {
+        let mut s = Segmenter::start();
+        let still = test_frame(0);
+        let mut runs = 0;
+        for _ in 0..30 {
+            runs += s.feed(&still) as u32;
+            std::thread::sleep(std::time::Duration::from_millis(33));
+        }
+        // 1 s de imagem parada: a primeira vez e no máximo uma atualização
+        assert!(runs <= 2, "IA rodou {runs} vezes com a imagem parada");
+        let mut moving = 0;
+        for i in 0..30 {
+            moving += s.feed(&test_frame(i * 20)) as u32;
+            std::thread::sleep(std::time::Duration::from_millis(33));
+        }
+        // mexendo: ~20 por segundo (33 ms entre quadros, mínimo 50 ms entre rodadas)
+        assert!(moving >= 12, "IA rodou só {moving} vezes com a imagem mexendo");
+        println!("IA: {runs}/30 parada, {moving}/30 mexendo");
+    }
+
+    #[test]
+    fn background_with_light_wrap_cost() {
+        let stats = Arc::new(FxStats::default());
+        let mut fx = Fx::new(stats.clone());
+        let cfg = FxConfig { bg: Bg::Blur, quality: CutQuality::High, ..Default::default() };
+        let base = test_frame(0);
+        let mut f = base.clone();
+        for _ in 0..40 {
+            f.copy_from_slice(&base);
+            fx.apply(&cfg, &mut f);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut tot = 0u32;
+        for _ in 0..20 {
+            f.copy_from_slice(&base);
+            fx.apply(&cfg, &mut f);
+            tot += stats.us.load(Ordering::Relaxed);
+        }
+        println!("fundo desfocado (alta, com light wrap): {:.2} ms por quadro na thread de vídeo", tot as f32 / 20.0 / 1000.0);
+    }
+
+    #[test]
+    fn light_wrap_only_near_the_edge() {
+        // pessoa = metade direita da imagem (meia resolução)
+        let alpha: Vec<u8> = (0..HW * HH).map(|i| if i % HW >= HW / 2 { 255 } else { 0 }).collect();
+        let w = light_wrap(&alpha);
+        let t = std::time::Instant::now();
+        for _ in 0..20 {
+            std::hint::black_box(light_wrap(&alpha));
+        }
+        println!("light wrap: {:.2} ms por quadro", t.elapsed().as_secs_f64() * 1000.0 / 20.0);
+        let row = HH / 2 * HW;
+        assert_eq!(w[row + HW / 2 - 3], 0, "fundo não leva light wrap");
+        assert!(w[row + HW / 2] > 40, "a borda da pessoa devia receber luz do fundo: {}", w[row + HW / 2]);
+        assert_eq!(w[row + HW / 2 + 20], 0, "o miolo da pessoa mudou");
+    }
+
     #[test]
     fn model_loads_and_runs() {
-        let s = Segmenter::start();
+        let mut s = Segmenter::start();
         assert!(s.error.is_none(), "{:?}", s.error);
         let nv12 = vec![128u8; W * H * 3 / 2];
         s.feed(&nv12);

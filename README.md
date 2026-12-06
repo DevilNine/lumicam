@@ -82,13 +82,22 @@ Command line for scripts and shortcuts: `Lumicam.exe --cmd show|hide|pair|reconn
 **Camera**
 - Back, front and extra back lenses, 720p or 1080p, 24/30/60 FPS, bitrate from 2 to 20 Mb/s.
 - Zoom, exposure, flashlight, rotation and mirror, controlled from the PC.
+- When the phone camera offers them: face-priority exposure, auto framing (Android 14+), its own background blur and
+  stabilization. These run on the phone's camera chip, so the PC spends nothing on them.
 
 **Effects (on the PC)**
-- **AI background:** blur, image or solid color, cut out by MediaPipe Selfie Segmentation running on the CPU (~23 ms per frame on its own thread).
+- **AI background:** blur, image or solid color, cut out by MediaPipe Selfie Segmentation running on the CPU (~23 ms per run on its own thread).
+  It only runs again when the picture moves (up to 20 times a second) and once a second when you sit still.
+  The mask is smoothed more where the picture is still and follows fast where it moved; on **High**, a light wrap lets
+  the background light spill a few pixels over your edge, so you no longer look pasted on.
   **Quality: High** snaps the edge to hair and shoulders with a fast guided filter (~5 ms per frame at 960×540);
   **Fast** skips it to save CPU. The blur ignores your own pixels, so there is no bright halo around your head.
 - **Chroma key** for a green screen.
 - **7 looks** plus custom brightness, contrast, saturation, temperature, tint, shadows and sharpness.
+- **Auto light:** brightens a dark picture gradually and leaves a good one alone (one table lookup per pixel).
+- **LUT (.cube):** load the same look you use in Premiere, DaVinci or Photoshop (~5 ms per 1080p frame, only when on).
+- **Decoding on the graphics card:** H.264 goes through Windows' own Media Foundation decoder on the GPU's video block,
+  with OpenH264 as a fallback. On a phone-like 1080p30 10 Mb/s High-profile stream: ~4 ms of CPU per frame instead of ~22 ms.
 
 **Sound**
 - The PC's sound plays on the phone (WASAPI loopback, 48 kHz PCM). Silence is not sent.
@@ -168,7 +177,7 @@ flowchart LR
     SPK["AAudio speaker"]
   end
   subgraph PC["Windows 11 PC (Lumicam.exe, Rust)"]
-    DEC["OpenH264 decoder<br/>(own thread)"] --> FX["Effects<br/>AI cutout (ONNX), chroma key, looks"]
+    DEC["H.264 decoder: Media Foundation on the GPU,<br/>OpenH264 fallback (own thread)"] --> FX["Effects<br/>AI cutout (ONNX), chroma key, looks"]
     FX --> SHM["Shared memory<br/>NV12 + BGRA"]
     SHM --> VCAM["Lumicam camera<br/>Media Foundation virtual camera (C++)"]
     VCAM --> APPS["Zoom · Teams · Discord · OBS · browser"]

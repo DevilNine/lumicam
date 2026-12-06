@@ -82,13 +82,23 @@ Linha de comando para atalhos e scripts: `Lumicam.exe --cmd mostrar|esconder|par
 **Câmera**
 - Lente traseira, frontal e traseiras extras, 720p ou 1080p, 24/30/60 FPS, taxa de 2 a 20 Mb/s.
 - Zoom, exposição, lanterna, giro e espelho, controlados pelo PC.
+- Quando a câmera do celular oferece: exposição pelo rosto, enquadramento automático (Android 14+), o desfoque do
+  próprio celular e estabilização. Rodam no chip da câmera do celular, então o PC não gasta nada com eles.
 
 **Efeitos (no PC)**
-- **Fundo por IA:** desfoque, imagem ou cor, recortado pelo MediaPipe Selfie Segmentation rodando na CPU (~23 ms por quadro numa thread própria).
+- **Fundo por IA:** desfoque, imagem ou cor, recortado pelo MediaPipe Selfie Segmentation rodando na CPU (~23 ms por rodada numa thread própria).
+  Ela só roda de novo quando a imagem mexe (até 20 vezes por segundo) e uma vez por segundo quando você fica parado.
+  A máscara é mais suavizada onde a imagem está parada e acompanha rápido onde mexeu; na **Alta**, o light wrap deixa a
+  luz do fundo vazar alguns pixels sobre a sua borda, e o recorte para de parecer colado.
   **Qualidade Alta** encaixa a borda no cabelo e nos ombros com um filtro guiado rápido (~5 ms por quadro em 960×540);
   **Rápido** pula essa etapa e gasta menos CPU. O desfoque ignora os seus próprios pixels, então não sobra halo claro em volta da cabeça.
 - **Chroma key** para fundo verde.
 - **7 estilos** e ajuste próprio de brilho, contraste, saturação, temperatura, tom, sombras e nitidez.
+- **Luz automática:** clareia aos poucos uma imagem escura e não mexe numa boa (uma consulta de tabela por pixel).
+- **LUT (.cube):** o mesmo visual que você usa no Premiere, DaVinci ou Photoshop (~5 ms por quadro em 1080p, só se ligada).
+- **Decodificação na placa de vídeo:** o H.264 passa pelo decodificador Media Foundation do próprio Windows, no bloco de
+  vídeo da GPU, com o OpenH264 de reserva. Num fluxo parecido com o do celular (1080p30, 10 Mb/s, perfil High): ~4 ms de
+  CPU por quadro em vez de ~22 ms.
 
 **Som**
 - O som do PC toca no celular (WASAPI loopback, PCM 48 kHz). Silêncio não trafega.
@@ -169,7 +179,7 @@ flowchart LR
     SPK["Alto-falante (AAudio)"]
   end
   subgraph PC["PC com Windows 11 (Lumicam.exe, Rust)"]
-    DEC["Decodificador OpenH264<br/>(thread própria)"] --> FX["Efeitos<br/>recorte por IA (ONNX), chroma key, estilos"]
+    DEC["Decodificador H.264: Media Foundation na GPU,<br/>OpenH264 de reserva (thread própria)"] --> FX["Efeitos<br/>recorte por IA (ONNX), chroma key, estilos"]
     FX --> SHM["Memória compartilhada<br/>NV12 + BGRA"]
     SHM --> VCAM["Câmera Lumicam<br/>câmera virtual Media Foundation (C++)"]
     VCAM --> APPS["Zoom · Teams · Discord · OBS · navegador"]

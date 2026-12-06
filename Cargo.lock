@@ -1727,7 +1727,7 @@ dependencies = [
 
 [[package]]
 name = "iconer"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "tiny-skia",
 ]
@@ -2238,7 +2238,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lumicam"
-version = "2.1.5"
+version = "2.2.0"
 dependencies = [
  "eframe",
  "egui-phosphor",
@@ -2255,13 +2255,14 @@ dependencies = [
  "tract-onnx",
  "tray-icon",
  "wasapi",
+ "windows",
  "windows-sys 0.60.2",
  "winresource",
 ]
 
 [[package]]
 name = "lumicam-android"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "android_logger",
  "hex",
@@ -2275,7 +2276,7 @@ dependencies = [
 
 [[package]]
 name = "lumicam-proto"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "chacha20poly1305",
  "hex",
