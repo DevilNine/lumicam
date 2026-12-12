@@ -8,6 +8,7 @@ mod audio;
 mod config;
 mod core;
 mod fx;
+mod heavy;
 mod hwdec;
 mod i18n;
 mod look;
@@ -314,6 +315,7 @@ fn main() {
     }
 
     serve_local(sh.clone());
+    heavy::spawn_watch(sh.clone());
     tray::spawn(sh.clone());
     update::spawn_auto(sh.clone());
     telemetry::spawn(sh.clone());

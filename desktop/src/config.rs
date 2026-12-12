@@ -56,6 +56,9 @@ pub struct AppConfig {
     pub update_check: bool,
     /// relatório de desempenho local (desligado até o usuário ligar)
     pub telemetry: bool,
+    /// com o celular apertado (pouca memória ou quente), procurar apps pesados pelo ADB e
+    /// perguntar se pode fechar
+    pub heavy_watch: bool,
 }
 
 impl Default for AppConfig {
@@ -88,6 +91,7 @@ impl Default for AppConfig {
             lang: "auto".into(),
             update_check: true,
             telemetry: false,
+            heavy_watch: true,
         }
     }
 }

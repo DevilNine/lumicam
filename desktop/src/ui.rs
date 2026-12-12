@@ -196,6 +196,9 @@ struct App {
     install_msg: Arc<Mutex<String>>,
     cam_installed: Option<bool>,
     was_installing: bool,
+    /// janela "Apps pesados" aberta e os apps marcados nela (começam todos desmarcados)
+    hv_open: bool,
+    hv_sel: std::collections::HashSet<String>,
 }
 
 impl App {
@@ -234,6 +237,8 @@ impl App {
             install_msg: Arc::new(Mutex::new(String::new())),
             cam_installed: Some(crate::vcam::installed()),
             was_installing: false,
+            hv_open: false,
+            hv_sel: Default::default(),
         }
     }
 }
@@ -609,6 +614,9 @@ impl eframe::App for App {
 
         if shown {
             self.update_modal(ctx);
+            if !self.upd_modal {
+                self.heavy_modal(ctx);
+            }
         }
 
         let anim = matches!(st.phase, Phase::Streaming | Phase::Connected) || busy(&st) || st.scanning || self.tab == Tab::Sound;
@@ -1374,8 +1382,150 @@ impl App {
             }
         }
 
+        self.section_heavy(ui);
+
         section(ui, false, ic::SHIELD_CHECK, t("ph.security"));
         hint(ui, t("ph.security_desc"));
+    }
+
+    /// Apps pesados no celular: ligar o aviso automático, procurar agora e o último resultado.
+    fn section_heavy(&mut self, ui: &mut Ui) {
+        section(ui, false, ic::GAUGE, t("hv.title"));
+        let mut on = self.sh.cfg().heavy_watch;
+        if toggle_row(ui, t("hv.watch"), Some(t("hv.watch_tip")), &mut on) {
+            self.sh.update_cfg(|c| c.heavy_watch = on);
+        }
+        let (busy, msg, n) = {
+            let st = crate::heavy::state();
+            (st.busy, st.msg.clone(), st.report.as_ref().map(|r| r.apps.len()).unwrap_or(0))
+        };
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!busy, secondary(with_icon(ic::MAGNIFYING_GLASS, t("hv.scan")))).clicked() {
+                crate::heavy::scan_now(&self.sh);
+            }
+            if n > 0 && ui.add_enabled(!busy, quiet(format!("{} ({n})", t("hv.review")))).clicked() {
+                let mut st = crate::heavy::state();
+                st.prompt = true;
+                st.done = false;
+            }
+            if busy {
+                ui.add(egui::Spinner::new().size(14.0).color(ACCENT));
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
+            }
+        });
+        if !msg.is_empty() {
+            ui.add(egui::Label::new(RichText::new(msg).size(T_SMALL).color(TEXT)).wrap());
+        }
+        hint(ui, t("hv.needs_adb"));
+    }
+
+    /// Janela "Apps pesados": lista com caixas desmarcadas; só fecha o que for marcado.
+    fn heavy_modal(&mut self, ctx: &egui::Context) {
+        let (prompt, busy, done, msg, report) = {
+            let st = crate::heavy::state();
+            (st.prompt, st.busy, st.done, st.msg.clone(), st.report.clone())
+        };
+        if !prompt {
+            self.hv_open = false;
+            return;
+        }
+        if !self.hv_open {
+            self.hv_open = true;
+            self.hv_sel.clear();
+        }
+        let Some(report) = report else { return };
+        let mut action: Option<bool> = None; // Some(true) = fechar, Some(false) = agora não
+        let mut finish = false;
+        let resp = egui::Modal::new(Id::new("apps_pesados"))
+            .backdrop_color(Color32::from_black_alpha(150))
+            .frame(Frame::new().fill(SURFACE).stroke(Stroke::new(1.0_f32, LINE)).corner_radius(12).inner_margin(Margin::same(S6 as i8)))
+            .show(ctx, |ui| {
+                ui.set_width(400.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = S3;
+                    ui.label(RichText::new(ic::GAUGE).size(28.0).color(WARN));
+                    ui.label(RichText::new(t("hv.title")).font(semi(T_TITLE)).color(TEXT));
+                });
+                ui.add_space(S3);
+                if done {
+                    ui.add(egui::Label::new(RichText::new(&msg).color(TEXT)).wrap());
+                    ui.add_space(S4);
+                    if ui.add(primary(t("hv.ok").into())).clicked() {
+                        finish = true;
+                    }
+                    return;
+                }
+                if !msg.is_empty() {
+                    ui.label(RichText::new(&msg).font(mono(12.5)).color(DIM));
+                    ui.add_space(S1);
+                }
+                ui.add(egui::Label::new(RichText::new(t("hv.ask")).color(TEXT)).wrap());
+                ui.add_space(S2);
+                for a in &report.apps {
+                    let mut on = self.hv_sel.contains(&a.pkg);
+                    let why = match a.group {
+                        crate::heavy::Group::InUse => t("hv.in_use"),
+                        crate::heavy::Group::Cached => t("hv.cached"),
+                        _ => t("hv.bg"),
+                    };
+                    let mut detail = format!("{} MB", a.pss_kb / 1024);
+                    if a.cpu >= 1.0 {
+                        detail.push_str(&format!("  ·  CPU {:.0}%", a.cpu));
+                    }
+                    Frame::new().fill(RAISED).corner_radius(8).inner_margin(Margin::symmetric(S3 as i8, 6)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(&mut on, "").changed() {
+                                if on {
+                                    self.hv_sel.insert(a.pkg.clone());
+                                } else {
+                                    self.hv_sel.remove(&a.pkg);
+                                }
+                            }
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.label(RichText::new(crate::heavy::label(&a.pkg)).font(semi(T_BODY)).color(TEXT)).on_hover_text(&a.pkg);
+                                let c = if a.group == crate::heavy::Group::InUse { WARN } else { DIM };
+                                ui.label(RichText::new(format!("{detail}  ·  {why}")).size(T_SMALL).color(c));
+                            });
+                        });
+                    });
+                    ui.add_space(S1);
+                }
+                ui.add_space(S1);
+                hint(ui, t("hv.warn"));
+                ui.add_space(S4);
+                ui.horizontal(|ui| {
+                    if busy {
+                        ui.add(egui::Spinner::new().size(16.0).color(ACCENT));
+                        ui.label(RichText::new(t("hv.closing")).color(TEXT));
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
+                        return;
+                    }
+                    if ui.add_enabled(!self.hv_sel.is_empty(), danger(with_icon(ic::X_CIRCLE, t("hv.close")))).clicked() {
+                        action = Some(true);
+                    }
+                    if ui.add(quiet(t("hv.not_now").into())).clicked() {
+                        action = Some(false);
+                    }
+                });
+            });
+        // Esc ou clique fora: o mesmo que "Agora não" (menos durante o fechamento)
+        if !busy && resp.should_close() {
+            if done {
+                finish = true;
+            } else {
+                action = Some(false);
+            }
+        }
+        match action {
+            Some(true) => crate::heavy::close_selected(&self.sh, self.hv_sel.iter().cloned().collect()),
+            Some(false) => crate::heavy::dismiss(),
+            None => {}
+        }
+        if finish {
+            crate::heavy::finish();
+        }
     }
 
     fn pairing(&mut self, ui: &mut Ui, st: &Status) {
