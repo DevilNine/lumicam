@@ -1,6 +1,6 @@
 [package]
 name = "lumicam"
-version = "2.2.1"  # só o app do PC; o APK segue a versão do workspace
+version = "2.3.0"  # só o app do PC; o APK segue a versão do workspace
 edition.workspace = true
 license.workspace = true
 publish = false
