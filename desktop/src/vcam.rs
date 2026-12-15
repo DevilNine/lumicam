@@ -94,6 +94,9 @@ pub fn any_installed() -> bool {
 
 /// Pede para o Windows abrir este .exe como administrador e instalar a câmera. Espera terminar.
 pub fn request_install() -> Result<(), String> {
+    if crate::config::profile().is_some() {
+        return Err(crate::i18n::t("app.profile_cam").into());
+    }
     run_elevated("--install-camera")?;
     if installed() {
         Ok(())
@@ -220,7 +223,7 @@ impl Shm {
             let sa = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: psd, bInheritHandle: 0 };
             // Local\ (sessão do usuário): Global\ exige SeCreateGlobalPrivilege, que só admin tem
             // ("Acesso negado (os error 5)" com UAC ligado). A DLL do serviço acha em Session\<n>\.
-            let name = w("Local\\LumicamFrames");
+            let name = w(&crate::config::scoped("Local\\LumicamFrames"));
             let h = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, SIZE as u32, name.as_ptr());
             windows_sys::Win32::Foundation::LocalFree(psd);
             if h.is_null() {

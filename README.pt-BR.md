@@ -59,7 +59,8 @@ Cada versão traz o SHA-256 dos dois arquivos.
 3. Clique em **Parear** ao lado do seu celular e digite o código de 6 dígitos que aparece nele.
 4. Escolha a **Lumicam Camera** em qualquer programa. Pronto.
 
-Daí em diante o PC acha o celular sozinho, mesmo se o IP mudar, e só conversa com ele.
+Daí em diante o PC acha o celular sozinho, mesmo se o IP mudar, e só conversa com celulares que você pareou.
+Dá para parear vários: o Lumicam conecta no que estiver aberto e só pergunta qual usar quando há dois abertos ao mesmo tempo.
 O celular pode ficar de tela apagada (toque em **Apagar a tela**): a câmera continua e a bateria dura muito mais.
 
 **Celular como caixa de som:** ligue **Som** na janela do PC. Escolha **Baixa latência** (~80 ms, para vídeos e chamadas)

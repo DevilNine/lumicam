@@ -7,10 +7,11 @@
 //! * Grafite neutro; uma cor de ação (limão, a luz de "no ar" de uma câmera); estados em
 //!   verde, âmbar e vermelho, sempre com texto junto (a cor nunca é o único sinal).
 use crate::audio::AudioMode;
-use crate::config::Mode;
+use crate::config::{Mode, PairedDevice};
 use crate::core::{Cmd, PairState, Phase, Shared, Status};
 use crate::fx::{Bg, CutQuality, Cutout, FxConfig, Preset};
 use crate::i18n::{self, num, t, tf};
+use crate::net::Found;
 use crate::video::{PREVIEW_H, PREVIEW_W};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Button, Color32, ColorImage, CornerRadius, FontData, FontFamily, FontId, Frame, Id, Layout, Margin, Rect, RichText, Sense,
@@ -31,6 +32,8 @@ const WELL: Color32 = Color32::from_rgb(8, 8, 10);
 const RAISED: Color32 = Color32::from_rgb(32, 32, 37);
 const RAISED_HOVER: Color32 = Color32::from_rgb(42, 42, 48);
 const LINE: Color32 = Color32::from_rgb(38, 38, 43);
+/// botão em cima de RAISED
+const LINE_STRONG: Color32 = Color32::from_rgb(56, 56, 63);
 const TEXT: Color32 = Color32::from_rgb(237, 237, 239);
 /// texto de apoio: 7:1 sobre SURFACE
 const DIM: Color32 = Color32::from_rgb(161, 161, 170);
@@ -54,6 +57,8 @@ const ROW_H: f32 = 32.0;
 const LABEL_W: f32 = 104.0;
 const PANEL_W: f32 = 392.0;
 const CTRL_H: f32 = 32.0;
+/// cada opção de "Qual celular usar?"
+const CHOICE_H: f32 = 44.0;
 
 // ---- texto: base 14, passo ~1,125 ----------------------------------------------------------------
 const T_SMALL: f32 = 12.5;
@@ -186,7 +191,8 @@ struct App {
     tex_seq: u64,
     tab: Tab,
     pair_open: bool,
-    forget_confirm: bool,
+    /// ID do celular cujo "Esquecer" está pedindo confirmação
+    forget_confirm: Option<String>,
     /// a janela "Nova atualização" está aberta (fica aberta durante o download)
     upd_modal: bool,
     code: String,
@@ -229,7 +235,7 @@ impl App {
             hidden: false,
             frames: 0,
             pair_open,
-            forget_confirm: false,
+            forget_confirm: None,
             upd_modal: false,
             code: String::new(),
             outputs: Vec::new(),
@@ -348,6 +354,16 @@ fn quiet(text: String) -> Button<'static> {
 fn danger(text: String) -> Button<'static> {
     Button::new(RichText::new(text).color(ERR)).fill(Color32::TRANSPARENT).corner_radius(8).min_size(vec2(0.0, CTRL_H))
 }
+/// Opção de "Qual celular usar?": nome em destaque e uma nota (último usado ou IP) ao lado.
+fn phone_button(name: &str, note: &str) -> Button<'static> {
+    let mut job = egui::text::LayoutJob::default();
+    let fmt = |font: FontId, color: Color32| egui::TextFormat { font_id: font, color, valign: Align::Center, ..Default::default() };
+    // nome comprido não pode empurrar a nota para fora do botão
+    let short: String = if name.chars().count() > 24 { name.chars().take(23).chain(std::iter::once('…')).collect() } else { name.into() };
+    job.append(&short, 0.0, fmt(semi(T_BODY), TEXT));
+    job.append(note, S3, fmt(FontId::proportional(T_SMALL), DIM));
+    Button::new(job).fill(RAISED).corner_radius(8)
+}
 fn with_icon(icon: &str, text: &str) -> String {
     format!("{icon}  {text}")
 }
@@ -360,6 +376,7 @@ fn phase_style(s: &Status) -> (Color32, &'static str) {
         Phase::NotPaired => (DIM, t("phase.not_paired")),
         Phase::Retrying => (WARN, t("phase.retrying")),
         Phase::Searching => (WARN, t("phase.searching")),
+        Phase::Choosing => (WARN, t("phase.choosing")),
         Phase::Connecting => (WARN, t("phase.connecting")),
         Phase::Starting => (WARN, t("phase.starting")),
         Phase::Stopped => (DIM, t("phase.stopped")),
@@ -584,6 +601,13 @@ impl eframe::App for App {
             .frame(Frame::new().fill(SURFACE).inner_margin(Margin::symmetric(EDGE, 0)).stroke(Stroke::new(1.0_f32, LINE)))
             .show(ctx, |ui| self.header(ui, &st));
 
+        if let Some(f) = &st.offer {
+            egui::TopBottomPanel::top("outro-celular")
+                .exact_height(48.0)
+                .frame(Frame::new().fill(RAISED).inner_margin(Margin::symmetric(EDGE, 0)).stroke(Stroke::new(1.0_f32, LINE)))
+                .show(ctx, |ui| self.other_phone(ui, f));
+        }
+
         egui::SidePanel::right("ajustes")
             .exact_width(PANEL_W)
             .resizable(false)
@@ -632,7 +656,8 @@ impl App {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = S3;
             ui.add(egui::Image::new((self.logo.id(), vec2(24.0, 24.0))));
-            ui.label(RichText::new("Lumicam").font(semi(16.0)).color(TEXT));
+            let name = crate::config::profile().map(|p| format!("Lumicam ({p})")).unwrap_or_else(|| "Lumicam".into());
+            ui.label(RichText::new(name).font(semi(16.0)).color(TEXT));
             if !st.device_name.is_empty() {
                 let (r, _) = ui.allocate_exact_size(vec2(1.0, 20.0), Sense::hover());
                 ui.painter().vline(r.center().x, r.y_range(), Stroke::new(1.0_f32, LINE));
@@ -653,6 +678,23 @@ impl App {
                 if self.sh.cfg().audio_enabled && self.sh.audio.running.load(Ordering::Relaxed) {
                     ui.label(RichText::new(ic::SPEAKER_HIGH).size(16.0).color(DIM)).on_hover_text(t("snd.title"));
                 }
+            });
+        });
+    }
+
+    /// Aviso: outro celular pareado abriu o app. Não interrompe a imagem.
+    fn other_phone(&mut self, ui: &mut Ui, f: &Found) {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.add(quiet(t("ph.keep_current").into())).clicked() {
+                self.sh.send(Cmd::KeepCurrent);
+            }
+            // sobre RAISED, o botão secundário comum sumiria
+            if ui.add(secondary(with_icon(ic::ARROWS_LEFT_RIGHT, t("ph.switch"))).fill(LINE_STRONG)).clicked() {
+                self.sh.send(Cmd::Choose(f.ann.id.clone()));
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.label(RichText::new(ic::DEVICE_MOBILE).size(16.0).color(DIM));
+                ui.add(egui::Label::new(RichText::new(tf("ph.also_open", &[&f.ann.name])).color(TEXT)).truncate());
             });
         });
     }
@@ -763,7 +805,7 @@ impl App {
         let (color, title) = phase_style(st);
         let action = self.main_action(st);
         let icon = match st.phase {
-            Phase::NotPaired => ic::DEVICE_MOBILE,
+            Phase::NotPaired | Phase::Choosing => ic::DEVICE_MOBILE,
             Phase::Paused => ic::PAUSE,
             Phase::Connected => ic::SPEAKER_HIGH,
             Phase::Retrying => ic::WIFI_SLASH,
@@ -780,7 +822,10 @@ impl App {
         job.halign = Align::Center;
         let galley = ui.fonts(|f| f.layout_job(job));
         let gh = galley.size().y;
-        let block_h = 40.0 + S4 + 28.0 + S2 + gh + if action.is_some() { S6 + 38.0 } else { 0.0 };
+        // quatro cabem no visor da menor janela; com mais, os outros ficam na aba Celular
+        let choices = if st.phase == Phase::Choosing { &st.choices[..st.choices.len().min(4)] } else { &[] };
+        let choices_h = if choices.is_empty() { 0.0 } else { S6 + choices.len() as f32 * (CHOICE_H + S2) - S2 };
+        let block_h = 40.0 + S4 + 28.0 + S2 + gh + choices_h + if action.is_some() { S6 + 38.0 } else { 0.0 };
         let mut y = c.y - block_h / 2.0;
         p.circle_filled(pos2(c.x, y + 20.0), 20.0, color.gamma_multiply(0.14));
         if busy(st) {
@@ -794,6 +839,15 @@ impl App {
         y += 28.0 + S2;
         p.galley(pos2(c.x, y), galley, DIM);
         y += gh;
+        let last = self.sh.cfg().device.map(|d| d.id);
+        for (i, f) in choices.iter().enumerate() {
+            let bw = (w - 48.0).min(340.0);
+            let br = Rect::from_min_size(pos2(c.x - bw / 2.0, y + S6 + i as f32 * (CHOICE_H + S2)), vec2(bw, CHOICE_H));
+            let note = if last.as_ref() == Some(&f.ann.id) { t("ph.last_used").to_string() } else { f.ip.to_string() };
+            if ui.new_child(egui::UiBuilder::new().max_rect(br)).add_sized(br.size(), phone_button(&f.ann.name, &note)).on_hover_text(f.ip.to_string()).clicked() {
+                self.sh.send(Cmd::Choose(f.ann.id.clone()));
+            }
+        }
         if let Some((label, cmd)) = action {
             let bw = 200.0;
             let br = Rect::from_min_size(pos2(c.x - bw / 2.0, y + S6), vec2(bw, 38.0));
@@ -1306,49 +1360,21 @@ impl App {
             hint(ui, t("ph.adb_hint"));
         } else {
             ui.add_space(S1);
-            match &cfg.device {
-                Some(d) if self.forget_confirm => {
-                    Frame::new().fill(WELL).corner_radius(10).inner_margin(Margin::same(S4 as i8)).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(RichText::new(tf("ph.forget_q", &[&d.name])).font(semi(T_BODY)));
-                        hint(ui, t("ph.forget_desc"));
-                        ui.add_space(S1);
-                        ui.horizontal(|ui| {
-                            if ui.add(secondary(t("ph.keep").into())).clicked() {
-                                self.forget_confirm = false;
-                            }
-                            if ui.add(danger(with_icon(ic::TRASH, t("ph.forget")))).clicked() {
-                                self.forget_confirm = false;
-                                self.sh.send(Cmd::Forget);
-                                self.pair_open = true;
-                                self.sh.send(Cmd::Scan);
-                            }
-                        });
-                    });
+            if cfg.devices.is_empty() {
+                hint(ui, t("ph.none"));
+            }
+            for d in &cfg.devices {
+                if self.forget_confirm.as_ref() == Some(&d.id) {
+                    self.forget_card(ui, d);
+                } else {
+                    self.device_card(ui, d, st);
                 }
-                Some(d) => {
-                    Frame::new().fill(RAISED).corner_radius(10).inner_margin(Margin::symmetric(S3 as i8, 10)).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(ic::DEVICE_MOBILE).size(20.0).color(DIM));
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 0.0;
-                                ui.label(RichText::new(&d.name).font(semi(T_BODY))).on_hover_text(format!("ID {}", &d.id));
-                                ui.label(RichText::new(tf("ph.last_ip", &[&d.last_ip])).size(T_SMALL).color(DIM));
-                            });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.add(danger(t("ph.forget").into())).clicked() {
-                                    self.forget_confirm = true;
-                                }
-                            });
-                        });
-                    });
-                    if !self.pair_open && ui.add(quiet(with_icon(ic::PLUS, t("ph.pair_other")))).clicked() {
-                        self.pair_open = true;
-                        self.sh.send(Cmd::Scan);
-                    }
-                }
-                None => hint(ui, t("ph.none")),
+            }
+            if !cfg.devices.is_empty() && !self.pair_open && ui.add(quiet(with_icon(ic::PLUS, t("ph.pair_other")))).clicked() {
+                self.pair_open = true;
+                // sem isto, reabrir mostrava o "Pareado com…" da vez anterior
+                self.sh.send(Cmd::PairCancel);
+                self.sh.send(Cmd::Scan);
             }
             if self.pair_open {
                 ui.add_space(S1);
@@ -1526,6 +1552,59 @@ impl App {
         if finish {
             crate::heavy::finish();
         }
+    }
+
+    /// Um celular pareado: nome, situação e as ações dele.
+    fn device_card(&mut self, ui: &mut Ui, d: &PairedDevice, st: &Status) {
+        Frame::new().fill(RAISED).corner_radius(10).inner_margin(Margin::symmetric(S3 as i8, 10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(ic::DEVICE_MOBILE).size(20.0).color(DIM));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(danger(t("ph.forget").into())).clicked() {
+                        self.forget_confirm = Some(d.id.clone());
+                    }
+                    let in_use = st.current == d.id;
+                    let open = st.others.iter().chain(&st.choices).find(|f| f.ann.id == d.id);
+                    if open.is_some() && ui.add(secondary(t("ph.use").into()).fill(LINE_STRONG)).clicked() {
+                        self.sh.send(Cmd::Choose(d.id.clone()));
+                    }
+                    let (text, color) = match open {
+                        _ if in_use => (tf("ph.in_use", &[&st.device_ip]), OK),
+                        Some(_) => (t("ph.open_now").into(), TEXT),
+                        None => (tf("ph.last_ip", &[&d.last_ip]), DIM),
+                    };
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.add(egui::Label::new(RichText::new(&d.name).font(semi(T_BODY))).truncate()).on_hover_text(format!("{}  ·  {}  ·  ID {}", d.name, d.last_ip, d.id));
+                        ui.add(egui::Label::new(RichText::new(text).size(T_SMALL).color(color)).truncate());
+                    });
+                });
+            });
+        });
+    }
+
+    fn forget_card(&mut self, ui: &mut Ui, d: &PairedDevice) {
+        Frame::new().fill(WELL).corner_radius(10).inner_margin(Margin::same(S4 as i8)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(tf("ph.forget_q", &[&d.name])).font(semi(T_BODY)));
+            hint(ui, t("ph.forget_desc"));
+            ui.add_space(S1);
+            ui.horizontal(|ui| {
+                if ui.add(secondary(t("ph.keep").into())).clicked() {
+                    self.forget_confirm = None;
+                }
+                if ui.add(danger(with_icon(ic::TRASH, t("ph.forget")))).clicked() {
+                    self.forget_confirm = None;
+                    self.sh.send(Cmd::Forget(d.id.clone()));
+                    // era o último: o próximo passo é parear
+                    if self.sh.cfg().devices.len() <= 1 {
+                        self.pair_open = true;
+                        self.sh.send(Cmd::Scan);
+                    }
+                }
+            });
+        });
     }
 
     fn pairing(&mut self, ui: &mut Ui, st: &Status) {
@@ -1841,5 +1920,151 @@ impl App {
         });
         ui.add_space(S2);
         ui.add(egui::Label::new(RichText::new(t("app.commands")).font(mono(11.5)).color(DIM)).wrap());
+    }
+}
+
+/// A janela de verdade, sem tela: desenha, acha o texto do botão e clica nele.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppConfig;
+    use std::sync::mpsc::{channel, Receiver};
+
+    struct Win {
+        app: App,
+        ctx: egui::Context,
+        sh: Arc<Shared>,
+        rx: Receiver<Cmd>,
+    }
+
+    fn found(id: &str, name: &str) -> Found {
+        Found { ann: lumicam_proto::Announce { v: 2, id: id.into(), name: name.into(), port: 1, pairing: true }, ip: "127.0.0.9".parse().unwrap() }
+    }
+
+    const LONG: &str = "Celular com um nome muito comprido, daqueles que não cabem em lugar nenhum da janela";
+
+    impl Win {
+        fn new(tab: Tab) -> Win {
+            let mut cfg = AppConfig::default();
+            for (id, name) in [("a", "Galaxy"), ("b", LONG)] {
+                cfg.add_device(PairedDevice { id: id.into(), name: name.into(), key_protected: String::new(), last_ip: "192.168.100.200".into() });
+            }
+            let (tx, rx) = channel();
+            let sh = Arc::new(Shared::new(cfg, tx));
+            sh.ui_visible.store(true, Ordering::Relaxed);
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let mut app = App::new(sh.clone(), &ctx);
+            app.tab = tab;
+            Win { app, ctx, sh, rx }
+        }
+
+        /// Um quadro na menor janela permitida. Devolve cada texto e onde ele ficou.
+        fn frame(&mut self, events: Vec<egui::Event>) -> Vec<(String, Rect)> {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 640.0))), events, ..Default::default() };
+            let app = &mut self.app;
+            let out = self.ctx.run(input, |ctx| eframe::App::update(app, ctx, &mut eframe::Frame::_new_kittest()));
+            let mut v = Vec::new();
+            for s in &out.shapes {
+                if let egui::Shape::Text(t) = &s.shape {
+                    v.push((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2())));
+                }
+            }
+            v
+        }
+
+        fn rects(&mut self, text: &str) -> Vec<Rect> {
+            self.frame(vec![]);
+            self.frame(vec![]).into_iter().filter(|(s, _)| s.contains(text)).map(|(_, r)| r).collect()
+        }
+
+        fn click(&mut self, text: &str, nth: usize) {
+            let all = self.rects(text);
+            let pos = all.get(nth).unwrap_or_else(|| panic!("\"{text}\" não está na tela")).center();
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.frame(vec![button(true)]);
+            self.frame(vec![button(false)]);
+        }
+
+        fn sent(&self) -> Vec<String> {
+            self.rx
+                .try_iter()
+                .map(|c| match c {
+                    Cmd::Choose(id) => format!("usar {id}"),
+                    Cmd::Forget(id) => format!("esquecer {id}"),
+                    Cmd::KeepCurrent => "manter".into(),
+                    Cmd::Scan => "procurar".into(),
+                    _ => "outro".into(),
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn clicking_a_phone_answers_the_question() {
+        let mut w = Win::new(Tab::Camera);
+        w.sh.set(|s| {
+            s.phase = Phase::Choosing;
+            s.choices = vec![found("a", "Galaxy"), found("b", LONG)];
+        });
+        w.click("Galaxy", 0);
+        assert_eq!(w.sent(), ["usar a"]);
+        w.click("Celular com um nome", 0);
+        assert_eq!(w.sent(), ["usar b"]);
+    }
+
+    #[test]
+    fn notice_switches_or_keeps() {
+        let mut w = Win::new(Tab::Camera);
+        w.sh.set(|s| {
+            s.phase = Phase::Streaming;
+            s.current = "a".into();
+            s.offer = Some(found("b", LONG));
+        });
+        w.click(t("ph.switch"), 0);
+        w.click(t("ph.keep_current"), 0);
+        assert_eq!(w.sent(), ["usar b", "manter"]);
+    }
+
+    #[test]
+    fn phone_tab_acts_on_the_right_phone() {
+        let mut w = Win::new(Tab::Phone);
+        w.sh.set(|s| {
+            s.phase = Phase::Streaming;
+            s.current = "a".into();
+            s.device_ip = "192.168.100.200".into();
+            s.others = vec![found("b", LONG)];
+        });
+        assert_eq!(w.rects(t("ph.use")).len(), 1, "o que está em uso não tem \"Usar este\"");
+        w.click(t("ph.use"), 0);
+        assert_eq!(w.sent(), ["usar b"]);
+        // esquecer pede confirmação, e só do celular clicado
+        w.click(t("ph.forget"), 1);
+        assert!(w.sent().is_empty());
+        assert_eq!(w.app.forget_confirm.as_deref(), Some("b"));
+        let all = w.rects(t("ph.forget"));
+        w.click(t("ph.forget"), all.len() - 1);
+        assert_eq!(w.sent(), ["esquecer b"], "sobrou um pareado: não abre o pareamento");
+        assert!(!w.app.pair_open);
+    }
+
+    #[test]
+    fn long_names_stay_inside_the_window() {
+        let mut w = Win::new(Tab::Phone);
+        w.sh.set(|s| {
+            s.phase = Phase::Choosing;
+            s.choices = (0..5).map(|i| found(&i.to_string(), LONG)).collect();
+            s.offer = Some(found("b", LONG));
+        });
+        for (s, r) in { w.frame(vec![]); w.frame(vec![]) } {
+            if s.contains("Celular com um nome") {
+                assert!(r.left() >= 0.0 && r.right() <= 1000.0 && r.bottom() <= 640.0, "{s}: {r:?}");
+            }
+        }
+        // sobrepor a etiqueta de "Usar este" ou "Esquecer" também é vazar
+        let name = w.rects("Celular com um nome").into_iter().filter(|r| r.left() > 1000.0 - PANEL_W).last().unwrap();
+        let forget = w.rects(t("ph.forget")).into_iter().last().unwrap();
+        assert!(name.right() < forget.left(), "{name:?} x {forget:?}");
     }
 }

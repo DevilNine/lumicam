@@ -24,7 +24,11 @@ pub struct PairedDevice {
 pub struct AppConfig {
     pub pc_id: String,
     pub pc_name: String,
+    /// o celular usado por último. Sempre um dos `devices`; continua no arquivo para a 2.2.1 (que
+    /// só conhece este campo) seguir funcionando se o usuário voltar de versão
     pub device: Option<PairedDevice>,
+    /// todos os celulares pareados
+    pub devices: Vec<PairedDevice>,
     pub mode: Mode,
     pub enabled: bool,
     pub camera: String,
@@ -67,6 +71,7 @@ impl Default for AppConfig {
             pc_id: String::new(),
             pc_name: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into()),
             device: None,
+            devices: Vec::new(),
             mode: Mode::Wifi,
             enabled: true,
             camera: "0".into(),
@@ -97,15 +102,19 @@ impl Default for AppConfig {
 }
 
 pub fn dir() -> PathBuf {
+    // os testes gravam configuração: nunca na do usuário
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("lumicam-testes-{}", std::process::id()));
+    }
     let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
-    PathBuf::from(base).join("Lumicam")
+    PathBuf::from(base).join(scoped("Lumicam"))
 }
 
 impl AppConfig {
     pub fn load() -> AppConfig {
         let p = dir().join("config.json");
         // o app se chamava Lente até a 2.0: traz a configuração antiga uma vez
-        if !p.exists() {
+        if !p.exists() && profile().is_none() {
             if let Some(old) = std::env::var_os("APPDATA").map(|b| PathBuf::from(b).join("Lente").join("config.json")) {
                 if old.exists() {
                     let _ = std::fs::create_dir_all(dir());
@@ -113,7 +122,7 @@ impl AppConfig {
                 }
             }
         }
-        let mut c: AppConfig = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut c = std::fs::read(&p).ok().and_then(|b| AppConfig::parse(&b)).unwrap_or_default();
         if c.pc_id.is_empty() {
             c.pc_id = lumicam_proto::random_hex(8);
             c.save();
@@ -132,8 +141,47 @@ impl AppConfig {
         }
     }
 
-    pub fn device_key(&self) -> Option<[u8; 32]> {
-        let d = self.device.as_ref()?;
+    /// Traz o celular único das versões até a 2.2.1 para a lista e mantém `device` dentro dela.
+    pub fn normalize(&mut self) {
+        match self.device.take() {
+            Some(d) => self.add_device(d),
+            None => self.device = self.devices.first().cloned(),
+        }
+    }
+
+    /// Guarda um pareamento novo (ou a chave nova de um celular já conhecido).
+    pub fn add_device(&mut self, d: PairedDevice) {
+        match self.devices.iter_mut().find(|x| x.id == d.id) {
+            Some(x) => *x = d.clone(),
+            None => self.devices.push(d.clone()),
+        }
+        self.device = Some(d);
+    }
+
+    /// Esquece só este celular.
+    pub fn forget(&mut self, id: &str) {
+        self.devices.retain(|d| d.id != id);
+        if self.device.as_ref().is_some_and(|d| d.id == id) {
+            self.device = self.devices.first().cloned();
+        }
+    }
+
+    /// Este celular é o que está em uso agora, neste endereço.
+    pub fn use_device(&mut self, id: &str, ip: &str) {
+        if let Some(d) = self.devices.iter_mut().find(|d| d.id == id) {
+            d.last_ip = ip.into();
+            self.device = Some(d.clone());
+        }
+    }
+
+    pub fn parse(b: &[u8]) -> Option<AppConfig> {
+        let mut c: AppConfig = serde_json::from_slice(b).ok()?;
+        c.normalize();
+        Some(c)
+    }
+
+    pub fn key_of(&self, id: &str) -> Option<[u8; 32]> {
+        let d = self.devices.iter().find(|d| d.id == id)?;
         let raw = unprotect(&hex::decode(&d.key_protected).ok()?)?;
         raw.try_into().ok()
     }
@@ -166,5 +214,133 @@ pub fn unprotect(data: &[u8]) -> Option<Vec<u8>> {
         let v = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
         LocalFree(out.pbData as _);
         Some(v)
+    }
+}
+
+/// Nome de perfil de teste aceito na variável LUMICAM_PERFIL.
+fn clean_profile(s: &str) -> Option<String> {
+    let s = s.trim();
+    let ok = !s.is_empty() && s.len() <= 24 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    ok.then(|| s.to_string())
+}
+
+/// Cópia de teste: com `LUMICAM_PERFIL=teste`, o Lumicam usa outra pasta de configuração e outros
+/// nomes de trava e de pipe, e não mexe na câmera do Windows, no atalho nem na atualização. Roda
+/// ao lado do instalado sem tocar em nada dele.
+pub fn profile() -> Option<&'static str> {
+    static P: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    P.get_or_init(|| std::env::var("LUMICAM_PERFIL").ok().and_then(|s| clean_profile(&s))).as_deref()
+}
+
+/// Nome de um objeto do Windows (trava, pipe, memória) que não pode ser dividido com outro perfil.
+pub fn scoped(name: &str) -> String {
+    match profile() {
+        Some(p) => format!("{name}-{p}"),
+        None => name.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dev(id: &str, key: &str) -> PairedDevice {
+        PairedDevice { id: id.into(), name: format!("cel {id}"), key_protected: key.into(), last_ip: "192.168.0.9".into() }
+    }
+
+    fn ids(c: &AppConfig) -> Vec<&str> {
+        c.devices.iter().map(|d| d.id.as_str()).collect()
+    }
+
+    fn cur(c: &AppConfig) -> Option<&str> {
+        c.device.as_ref().map(|d| d.id.as_str())
+    }
+
+    /// Config gravada pela 2.2.1: um celular só, com a chave cifrada de verdade (DPAPI).
+    #[test]
+    fn old_config_keeps_its_phone_and_key() {
+        let key = [7u8; 32];
+        let prot = hex::encode(protect(&key).expect("DPAPI"));
+        let old = format!(r#"{{"pc_id":"pc1","fps":60,"mirror":true,"device":{{"id":"moto","name":"moto g54 5G","key_protected":"{prot}","last_ip":"192.168.0.2"}}}}"#);
+        let c = AppConfig::parse(old.as_bytes()).unwrap();
+        assert_eq!(ids(&c), ["moto"]);
+        assert_eq!(cur(&c), Some("moto"));
+        assert_eq!(c.key_of("moto"), Some(key), "a chave tem que abrir sem parear de novo");
+        assert_eq!((c.pc_id.as_str(), c.fps, c.mirror), ("pc1", 60, true), "o resto da config não muda");
+    }
+
+    #[test]
+    fn config_without_phone_stays_empty() {
+        let c = AppConfig::parse(br#"{"pc_id":"pc1","device":null}"#).unwrap();
+        assert!(c.devices.is_empty() && c.device.is_none());
+    }
+
+    /// O que a versão nova grava, a 2.2.1 lê: o campo `device` continua preenchido.
+    #[test]
+    fn saved_file_still_has_the_old_field() {
+        let mut c = AppConfig::default();
+        c.add_device(dev("a", "k1"));
+        c.add_device(dev("b", "k2"));
+        let v: serde_json::Value = serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
+        assert_eq!(v["device"]["id"], "b");
+        assert_eq!(v["devices"].as_array().unwrap().len(), 2);
+        let again = AppConfig::parse(&serde_json::to_vec(&c).unwrap()).unwrap();
+        assert_eq!(ids(&again), ["a", "b"], "abrir de novo não duplica");
+    }
+
+    #[test]
+    fn pairing_another_phone_keeps_the_first() {
+        let mut c = AppConfig::default();
+        c.add_device(dev("a", "k1"));
+        c.add_device(dev("b", "k2"));
+        assert_eq!(ids(&c), ["a", "b"]);
+        assert_eq!(cur(&c), Some("b"));
+    }
+
+    #[test]
+    fn pairing_the_same_phone_again_replaces_the_key() {
+        let mut c = AppConfig::default();
+        c.add_device(dev("a", "k1"));
+        c.add_device(dev("b", "k2"));
+        c.add_device(dev("a", "k3"));
+        assert_eq!(ids(&c), ["a", "b"]);
+        assert_eq!(c.devices[0].key_protected, "k3");
+        assert_eq!(cur(&c), Some("a"));
+    }
+
+    #[test]
+    fn forgetting_one_phone_keeps_the_others() {
+        let mut c = AppConfig::default();
+        for id in ["a", "b", "c"] {
+            c.add_device(dev(id, "k"));
+        }
+        c.forget("a");
+        assert_eq!((ids(&c), cur(&c)), (vec!["b", "c"], Some("c")), "o que está em uso não muda");
+        c.forget("c");
+        assert_eq!((ids(&c), cur(&c)), (vec!["b"], Some("b")), "esqueceu o em uso: passa para outro");
+        c.forget("b");
+        assert!(c.devices.is_empty() && c.device.is_none());
+    }
+
+    #[test]
+    fn using_a_phone_updates_its_address() {
+        let mut c = AppConfig::default();
+        c.add_device(dev("a", "k1"));
+        c.add_device(dev("b", "k2"));
+        c.use_device("a", "192.168.0.50");
+        assert_eq!(cur(&c), Some("a"));
+        assert_eq!(c.device.as_ref().unwrap().last_ip, "192.168.0.50");
+        assert_eq!(c.devices[0].last_ip, "192.168.0.50");
+        assert_eq!(c.devices[1].last_ip, "192.168.0.9");
+        c.use_device("desconhecido", "1.2.3.4");
+        assert_eq!(cur(&c), Some("a"));
+    }
+
+    #[test]
+    fn profile_names() {
+        assert_eq!(clean_profile("teste").as_deref(), Some("teste"));
+        assert_eq!(clean_profile(" teste-2 ").as_deref(), Some("teste-2"));
+        assert_eq!(clean_profile(""), None);
+        assert_eq!(clean_profile(r"..\Lumicam"), None, "não pode sair da pasta de configuração");
     }
 }

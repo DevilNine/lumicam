@@ -1,0 +1,188 @@
+//! Celular simulado: fala o protocolo do Lumicam de verdade (busca, pareamento e conexão cifrada)
+//! sem precisar de um aparelho. Serve para testar dois celulares ao mesmo tempo. O vídeo é falso.
+//!
+//! Só atende no endereço dado; use 127.0.0.x para ficar dentro deste PC (e sem aviso do firewall):
+//!   cargo run -p lumicam-proto --example fake_phone -- 127.0.0.2 id-do-celular "Nome" <pc_id> <chave em hex>
+//! Digite "fechar" + Enter (ou feche o processo) para simular o app fechado.
+use lumicam_proto::*;
+use std::collections::HashMap;
+use std::io;
+use std::net::{Shutdown, TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+#[allow(dead_code)]
+pub struct Inner {
+    pub id: String,
+    pub name: String,
+    pub port: u16,
+    /// PCs pareados: pc_id -> chave
+    pub keys: Mutex<HashMap<String, [u8; 32]>>,
+    /// código na "tela" durante o pareamento
+    pub code: Mutex<Option<String>>,
+    /// sessões abertas agora
+    pub sessions: AtomicUsize,
+    /// sessões abertas desde o início
+    pub total: AtomicUsize,
+    stop: AtomicBool,
+    socks: Mutex<Vec<TcpStream>>,
+}
+
+pub struct FakePhone(pub Arc<Inner>);
+
+impl FakePhone {
+    pub fn start(ip: &str, id: &str, name: &str, keys: &[(&str, [u8; 32])]) -> io::Result<FakePhone> {
+        let udp = UdpSocket::bind((ip, UDP_PORT))?;
+        udp.set_read_timeout(Some(Duration::from_millis(50)))?;
+        let tcp = TcpListener::bind((ip, 0))?;
+        tcp.set_nonblocking(true)?;
+        let me = Arc::new(Inner {
+            id: id.into(),
+            name: name.into(),
+            port: tcp.local_addr()?.port(),
+            keys: Mutex::new(keys.iter().map(|(p, k)| (p.to_string(), *k)).collect()),
+            code: Mutex::new(None),
+            sessions: AtomicUsize::new(0),
+            total: AtomicUsize::new(0),
+            stop: AtomicBool::new(false),
+            socks: Mutex::new(Vec::new()),
+        });
+        let a = me.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 256];
+            while !a.stop.load(Ordering::SeqCst) {
+                if let Ok((n, from)) = udp.recv_from(&mut buf) {
+                    if buf[..n].starts_with(b"LUMICAM?") {
+                        let ann = Announce { v: VERSION, id: a.id.clone(), name: a.name.clone(), port: a.port, pairing: true };
+                        let _ = udp.send_to(&encode_announce(&ann), from);
+                    }
+                }
+            }
+        });
+        let a = me.clone();
+        std::thread::spawn(move || {
+            while !a.stop.load(Ordering::SeqCst) {
+                match tcp.accept() {
+                    Ok((s, _)) => {
+                        let a = a.clone();
+                        std::thread::spawn(move || {
+                            let _ = s.set_nonblocking(false);
+                            if let Ok(c) = s.try_clone() {
+                                a.socks.lock().unwrap().push(c);
+                            }
+                            if let Err(e) = handle(&a, s) {
+                                println!("{}: conexão terminou: {e}", a.name);
+                            }
+                        });
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        });
+        Ok(FakePhone(me))
+    }
+}
+
+/// Fechar o app: some da rede e derruba as conexões.
+impl Drop for FakePhone {
+    fn drop(&mut self) {
+        self.0.stop.store(true, Ordering::SeqCst);
+        for s in self.0.socks.lock().unwrap().drain(..) {
+            let _ = s.shutdown(Shutdown::Both);
+        }
+        // a porta da busca só fica livre quando a thread sair
+        std::thread::sleep(Duration::from_millis(120));
+    }
+}
+
+fn bad(m: &str) -> io::Error {
+    io::Error::other(m.to_string())
+}
+
+fn handle(me: &Arc<Inner>, mut s: TcpStream) -> io::Result<()> {
+    let Hs::Hello { pc_id, pair, nonce: nc, .. } = read_json(&mut s)? else { return Err(bad("esperava Hello")) };
+    if pair {
+        let code = random_code();
+        println!("{}: código {code}", me.name);
+        *me.code.lock().unwrap() = Some(code.clone());
+        let side = pair::Side::phone(&code, &pc_id, &me.id);
+        write_json(&mut s, &Hs::PairStart { device_id: me.id.clone(), name: me.name.clone(), spake: hex::encode(&side.msg) })?;
+        let Hs::PairSpake { spake } = read_json(&mut s)? else { return Err(bad("esperava PairSpake")) };
+        let key = side.finish(&hex::decode(spake).map_err(|_| bad("spake"))?).ok_or_else(|| bad("spake"))?;
+        let Hs::PairConfirm { mac } = read_json(&mut s)? else { return Err(bad("esperava PairConfirm")) };
+        if !pair::check(&pair::confirm_pc(&key), &mac) {
+            return write_json(&mut s, &Hs::Error { code: "wrong_code".into(), msg: String::new() });
+        }
+        me.keys.lock().unwrap().insert(pc_id, key);
+        return write_json(&mut s, &Hs::PairOk { mac: pair::confirm_phone(&key) });
+    }
+    let key = me.keys.lock().unwrap().get(&pc_id).copied();
+    let Some(key) = key else {
+        return write_json(&mut s, &Hs::Error { code: "not_paired".into(), msg: String::new() });
+    };
+    let np = random_hex(16);
+    let mac = auth::phone_mac(&key, &pc_id, &me.id, &nc, &np);
+    write_json(&mut s, &Hs::Challenge { device_id: me.id.clone(), name: me.name.clone(), nonce: np.clone(), mac })?;
+    let Hs::Response { mac } = read_json(&mut s)? else { return Err(bad("esperava Response")) };
+    if !auth::check(&auth::pc_mac(&key, &pc_id, &me.id, &nc, &np), &mac) {
+        return Err(bad("PC não provou a chave"));
+    }
+    println!("{}: PC conectado", me.name);
+    me.sessions.fetch_add(1, Ordering::SeqCst);
+    me.total.fetch_add(1, Ordering::SeqCst);
+    let r = session(me, s, &auth::session_keys(&key, &nc, &np));
+    me.sessions.fetch_sub(1, Ordering::SeqCst);
+    r
+}
+
+fn session(me: &Arc<Inner>, mut s: TcpStream, keys: &([u8; 32], [u8; 32])) -> io::Result<()> {
+    let (mut opener, mut sealer) = (Opener::new(&keys.0), Sealer::new(&keys.1));
+    let mut w = s.try_clone()?;
+    let (a, on) = (me.clone(), Arc::new(AtomicBool::new(true)));
+    let on2 = on.clone();
+    std::thread::spawn(move || {
+        let mut pts = 0;
+        while on2.load(Ordering::SeqCst) && !a.stop.load(Ordering::SeqCst) {
+            let st = Msg::Status(Status { battery: 50, streaming: true, ..Default::default() });
+            let video = Msg::Video { flags: VF_KEY, pts, data: vec![0, 0, 0, 1, 0x65, 0] };
+            if sealer.send(&mut w, &st).is_err() || sealer.send(&mut w, &video).is_err() {
+                break;
+            }
+            pts += 100_000;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    loop {
+        if let Err(e) = opener.recv(&mut s) {
+            on.store(false, Ordering::SeqCst);
+            return Err(e);
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn main() {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    let [ip, id, name, rest @ ..] = a.as_slice() else {
+        eprintln!("uso: fake_phone <ip> <id> <nome> [pc_id chave_hex]");
+        return;
+    };
+    let keys: Vec<(&str, [u8; 32])> = match rest {
+        [pc, k] => vec![(pc.as_str(), key_from_hex(k).expect("chave em hex (64 letras)"))],
+        _ => vec![],
+    };
+    let _phone = FakePhone::start(ip, id, name, &keys).expect("porta da busca ocupada nesse endereço");
+    println!("{name} aberto em {ip}");
+    let mut l = String::new();
+    // sem teclado (aberto por script): fica no ar até o processo ser fechado
+    while io::stdin().read_line(&mut l).map(|n| n > 0).unwrap_or(false) {
+        if l.trim() == "fechar" {
+            return;
+        }
+        l.clear();
+    }
+    loop {
+        std::thread::sleep(Duration::from_secs(60));
+    }
+}

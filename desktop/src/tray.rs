@@ -40,6 +40,7 @@ fn label(sh: &Shared) -> (String, Option<[u8; 3]>) {
         Phase::Connected => (t("phase.connected").into(), Some([61, 220, 151])),
         Phase::NotPaired => (t("phase.not_paired").into(), Some([248, 113, 113])),
         Phase::Retrying => (t("tray.no_signal").into(), Some([251, 191, 36])),
+        Phase::Choosing => (t("phase.choosing").into(), Some([251, 191, 36])),
         _ => (t("phase.connecting").into(), Some([251, 191, 36])),
     }
 }

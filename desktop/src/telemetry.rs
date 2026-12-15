@@ -192,7 +192,7 @@ fn private_words(sh: &Shared) -> Vec<String> {
             v.push(x);
         }
     }
-    if let Some(d) = &cfg.device {
+    for d in &cfg.devices {
         v.push(d.name.clone());
         v.push(d.id.clone());
     }

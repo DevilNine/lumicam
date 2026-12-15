@@ -26,8 +26,21 @@ pub fn local_ipv4s() -> Vec<Ipv4Addr> {
     v
 }
 
-/// Procura celulares. Para assim que achar `want` (se dado).
-pub fn discover(want: Option<&str>, last_ip: Option<Ipv4Addr>, timeout: Duration) -> Vec<Found> {
+/// Com mais de um celular pareado, quanto esperar pelos outros depois do primeiro responder.
+/// Cobre a varredura endereço por endereço, que começa aos 300 ms e acorda Wi-Fi dormindo.
+const GRACE: Duration = Duration::from_millis(1200);
+
+/// Quanto procurar: `Full` pergunta para cada endereço da rede; `Light` só manda um broadcast e
+/// tenta os últimos IPs (para conferir de vez em quando, com o vídeo no ar).
+#[derive(Clone, Copy, PartialEq)]
+pub enum Reach {
+    Full,
+    Light,
+}
+
+/// Procura celulares. Com `want` (IDs procurados), para antes do tempo: assim que todos
+/// responderem, ou `GRACE` depois do primeiro.
+pub fn discover(want: &[String], last_ips: &[Ipv4Addr], reach: Reach, timeout: Duration) -> Vec<Found> {
     let mut found: Vec<Found> = Vec::new();
     let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else { return found };
     let _ = sock.set_broadcast(true);
@@ -37,18 +50,22 @@ pub fn discover(want: Option<&str>, last_ip: Option<Ipv4Addr>, timeout: Duration
         let _ = sock.send_to(PROBE, SocketAddr::from((ip, UDP_PORT)));
     };
     // rodada 1: último IP + broadcast de cada rede
-    if let Some(ip) = last_ip {
-        send(ip);
+    for ip in last_ips {
+        send(*ip);
     }
-    send(Ipv4Addr::BROADCAST);
-    for a in &ifs {
-        let o = a.octets();
-        send(Ipv4Addr::new(o[0], o[1], o[2], 255));
+    // os testes automáticos ficam dentro do PC: nada de pacote na rede da casa
+    if !cfg!(test) {
+        send(Ipv4Addr::BROADCAST);
+        for a in &ifs {
+            let o = a.octets();
+            send(Ipv4Addr::new(o[0], o[1], o[2], 255));
+        }
     }
     let start = Instant::now();
-    let mut swept = false;
+    let mut swept = reach == Reach::Light || cfg!(test);
+    let mut first: Option<Instant> = None;
     let mut buf = [0u8; 1024];
-    while start.elapsed() < timeout {
+    while start.elapsed() < timeout && !enough(&found, want, first.map(|t| t.elapsed())) {
         // rodada 2 (depois de 300 ms): pergunta para cada endereço da /24, um por um. Pacote
         // direto acorda o Wi-Fi do celular mesmo quando ele ignora broadcast com a tela apagada.
         if !swept && start.elapsed() > Duration::from_millis(300) {
@@ -65,11 +82,10 @@ pub fn discover(want: Option<&str>, last_ip: Option<Ipv4Addr>, timeout: Duration
         if let Ok((n, from)) = sock.recv_from(&mut buf) {
             if let (Some(ann), IpAddr::V4(ip)) = (decode_announce(&buf[..n]), from.ip()) {
                 if !found.iter().any(|f| f.ann.id == ann.id) {
-                    let hit = want == Some(ann.id.as_str());
-                    found.push(Found { ann, ip });
-                    if hit {
-                        break;
+                    if first.is_none() && want.contains(&ann.id) {
+                        first = Some(Instant::now());
                     }
+                    found.push(Found { ann, ip });
                 }
             }
         }
@@ -165,5 +181,32 @@ fn phone_err(code: &str) -> String {
         "pairing_busy" => crate::i18n::t("pair.busy").to_string(),
         "not_paired" => crate::i18n::t("msg.forgotten").to_string(),
         c => c.to_string(),
+    }
+}
+
+/// A busca já pode parar? `since_first`: há quanto tempo o primeiro celular procurado respondeu.
+fn enough(found: &[Found], want: &[String], since_first: Option<Duration>) -> bool {
+    let all = want.iter().all(|w| found.iter().any(|f| f.ann.id == *w));
+    !want.is_empty() && (all || since_first.is_some_and(|t| t >= GRACE))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn on(id: &str) -> Found {
+        Found { ann: Announce { v: 2, id: id.into(), name: id.into(), port: 1, pairing: false }, ip: Ipv4Addr::LOCALHOST }
+    }
+
+    #[test]
+    fn search_stops_at_the_right_time() {
+        let ms = Duration::from_millis;
+        let (one, two) = (vec!["a".to_string()], vec!["a".to_string(), "b".to_string()]);
+        assert!(!enough(&[on("a")], &[], None), "busca geral (parear): vai até o fim do tempo");
+        assert!(!enough(&[on("x")], &one, None));
+        assert!(enough(&[on("a")], &one, Some(ms(0))), "um pareado só: conecta na hora, como antes");
+        assert!(!enough(&[on("a")], &two, Some(ms(500))), "o outro pode estar respondendo");
+        assert!(enough(&[on("a")], &two, Some(GRACE)), "o outro não está aberto");
+        assert!(enough(&[on("b"), on("a")], &two, Some(ms(1))), "os dois já responderam");
     }
 }

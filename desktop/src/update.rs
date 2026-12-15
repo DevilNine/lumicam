@@ -183,6 +183,10 @@ fn parse_release(json: &[u8]) -> Result<Release, String> {
 
 /// Consulta o GitHub agora (em outra thread).
 pub fn check(sh: &Arc<Shared>) {
+    // perfil de teste: atualizar trocaria o .exe que está sendo testado
+    if crate::config::profile().is_some() {
+        return;
+    }
     {
         let mut g = INNER.lock().unwrap();
         if matches!(g.state, State::Checking | State::Downloading | State::Restarting) {

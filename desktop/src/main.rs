@@ -7,6 +7,7 @@ mod adb;
 mod audio;
 mod config;
 mod core;
+mod devices;
 mod fx;
 mod heavy;
 mod hwdec;
@@ -94,7 +95,10 @@ pub fn quit(sh: &Arc<core::Shared>) {
     std::thread::spawn(move || {
         sh.send(core::Cmd::Quit);
         if let Ok(mut h) = sh.host.lock() {
-            h.stop();
+            // o aviso de parar vale para o PC todo: um perfil de teste desligaria a câmera do instalado
+            if config::profile().is_none() {
+                h.stop();
+            }
         }
         std::process::exit(0);
     });
@@ -109,10 +113,10 @@ fn message_box(text: &str) {
 /// Comandos para a instância aberta (atalhos/scripts): mostrar, parear, codigo:NNNNNN,
 /// reconectar, pausar, ligar, trocar, sair.
 fn handle_local(sh: &Arc<core::Shared>, cmd: &str) {
-    log(&format!("comando local: {}", if cmd.contains(':') { "codigo:******" } else { cmd }));
+    log(&format!("comando local: {}", if cmd.starts_with("codigo:") || cmd.starts_with("code:") { "codigo:******" } else { cmd }));
     match cmd {
         "parear" | "pair" => {
-            let found = net::discover(None, None, Duration::from_millis(2500));
+            let found = net::discover(&[], &[], net::Reach::Full, Duration::from_millis(2500));
             match found.into_iter().find(|f| f.ann.pairing) {
                 Some(f) => sh.send(core::Cmd::PairWith(f)),
                 None => log("parear: nenhum celular com o app aberto na tela"),
@@ -136,6 +140,16 @@ fn handle_local(sh: &Arc<core::Shared>, cmd: &str) {
             let code = c.split_once(':').map(|x| x.1).unwrap_or_default();
             sh.send(core::Cmd::PairCode(code.trim().to_string()))
         }
+        // vários celulares: escolher pelo nome (ou ID) e "Manter o atual" do aviso
+        c if c.starts_with("escolher:") || c.starts_with("choose:") => {
+            let want = c.split_once(':').map(|x| x.1.trim()).unwrap_or_default();
+            let st = sh.status();
+            match st.choices.iter().chain(&st.others).find(|f| f.ann.id == want || f.ann.name.eq_ignore_ascii_case(want)) {
+                Some(f) => sh.send(core::Cmd::Choose(f.ann.id.clone())),
+                None => log("escolher: nenhum celular pareado aberto com esse nome"),
+            }
+        }
+        "manter" | "keep" => sh.send(core::Cmd::KeepCurrent),
         _ => ui::show_window(sh),
     }
 }
@@ -148,7 +162,7 @@ fn wide(s: &str) -> Vec<u16> {
 fn take_instance() -> bool {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
-    let name = wide(MUTEX_NAME);
+    let name = wide(&config::scoped(MUTEX_NAME));
     // o handle fica aberto até o processo sair (é ele que marca "já aberto")
     let h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     if h.is_null() {
@@ -161,7 +175,7 @@ fn take_instance() -> bool {
 /// (a outra cópia pode estar acabando de abrir e ainda sem pipe).
 fn send_local(cmd: &str) -> bool {
     for _ in 0..30 {
-        match std::fs::OpenOptions::new().write(true).open(PIPE_NAME) {
+        match std::fs::OpenOptions::new().write(true).open(config::scoped(PIPE_NAME)) {
             Ok(mut f) => return f.write_all(cmd.as_bytes()).is_ok(),
             Err(_) => std::thread::sleep(Duration::from_millis(100)),
         }
@@ -177,7 +191,7 @@ fn serve_local(sh: Arc<core::Shared>) {
     use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_INBOUND;
     use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT};
     std::thread::spawn(move || {
-        let name = wide(PIPE_NAME);
+        let name = wide(&config::scoped(PIPE_NAME));
         loop {
             // segurança padrão: só o próprio usuário (e admin/sistema) consegue escrever
             let h = unsafe {
@@ -270,7 +284,7 @@ fn main() {
     let _ = LOG.set(Mutex::new(open_log(&dir, args.iter().any(|a| a == "--after-update"))));
     log(concat!("Lumicam ", env!("CARGO_PKG_VERSION"), " iniciado"));
     // instalado em Program Files sem atalho (versões até 2.2.0): cria no menu do usuário
-    if std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p == vcam::install_dir())).unwrap_or(false) && !shortcut::exists() {
+    if config::profile().is_none() && std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p == vcam::install_dir())).unwrap_or(false) && !shortcut::exists() {
         std::thread::spawn(|| match shortcut::create(false) {
             Ok(()) => log("atalho criado no menu Iniciar"),
             Err(e) => log(&format!("atalho do menu Iniciar: {e}")),
@@ -281,6 +295,9 @@ fn main() {
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 4);
     let _ = rayon::ThreadPoolBuilder::new().num_threads(threads).build_global();
 
+    if let Some(p) = config::profile() {
+        log(&format!("perfil de teste \"{p}\": sem câmera do Windows, sem atalho e sem atualização"));
+    }
     let cfg = config::AppConfig::load();
     i18n::set(&cfg.lang);
     let (tx, rx) = channel();
@@ -298,7 +315,9 @@ fn main() {
 
     // câmera nativa: sobe já (os apps enxergam a câmera mesmo antes do celular conectar)
     // e é refeita sozinha se o VCamSample.exe cair
-    {
+    if config::profile().is_some() {
+        sh.set(|s| s.vcam_err = i18n::t("app.profile_cam").into());
+    } else {
         let sh = sh.clone();
         std::thread::spawn(move || loop {
             if sh.quitting.load(Ordering::SeqCst) {
@@ -317,7 +336,9 @@ fn main() {
     serve_local(sh.clone());
     heavy::spawn_watch(sh.clone());
     tray::spawn(sh.clone());
-    update::spawn_auto(sh.clone());
+    if config::profile().is_none() {
+        update::spawn_auto(sh.clone());
+    }
     telemetry::spawn(sh.clone());
 
     // --tray: começa escondido na bandeja (iniciar com o Windows, testes)

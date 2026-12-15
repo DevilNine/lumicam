@@ -2,18 +2,22 @@
 //! A interface e a bandeja só mandam comandos (`Cmd`) e leem o `Status`.
 use crate::audio::{self, AudioMeter, AudioTx};
 use crate::config::{AppConfig, Mode, PairedDevice};
-use crate::net::{self, AuthErr, Found};
+use crate::devices::{self, Asking, Pick};
+use crate::net::{self, AuthErr, Found, Reach};
 use crate::vcam::Host;
 use crate::video::VIn;
 use crate::i18n::{t, tf};
 use crate::{adb, log};
 use lumicam_proto::{CamInfo, Control, LiveCfg, Msg, Opener, Sealer, StreamCfg, VF_CONFIG, VF_KEY};
-use std::collections::VecDeque;
-use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::collections::{HashSet, VecDeque};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+/// Conectado e com outro celular pareado: de quanto em quanto tempo ver se ele abriu o app.
+const PEEK_EVERY: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 30_000 });
 
 pub enum Cmd {
     Reconnect,
@@ -24,7 +28,12 @@ pub enum Cmd {
     PairWith(Found),
     PairCode(String),
     PairCancel,
-    Forget,
+    /// esquecer este celular (ID)
+    Forget(String),
+    /// usar este celular (ID): resposta de "Qual celular usar?" ou troca com o vídeo no ar
+    Choose(String),
+    /// "Manter o atual": não oferecer de novo o celular do aviso nesta conexão
+    KeepCurrent,
     Enable(bool),
     /// som ligado/desligado, modo ou saída mudaram
     AudioChanged,
@@ -38,6 +47,8 @@ pub enum Phase {
     Starting,
     NotPaired,
     Searching,
+    /// dois ou mais pareados abertos: esperando o usuário escolher
+    Choosing,
     Connecting,
     Streaming,
     /// conectado com a câmera desligada (só o som tocando no celular)
@@ -69,6 +80,14 @@ pub struct Status {
     pub fps_in: f32,
     pub mbps: f32,
     pub discovered: Vec<Found>,
+    /// opções de "Qual celular usar?"
+    pub choices: Vec<Found>,
+    /// ID do celular conectado agora (vazio = nenhum, ou modo ADB)
+    pub current: String,
+    /// outros pareados abertos enquanto este está conectado
+    pub others: Vec<Found>,
+    /// o que o aviso "também está aberto" está oferecendo
+    pub offer: Option<Found>,
     pub scanning: bool,
     pub pair: PairState,
     pub vcam_err: String,
@@ -215,12 +234,14 @@ pub fn live_cfg(c: &AppConfig) -> LiveCfg {
 pub fn spawn(sh: Arc<Shared>, rx: Receiver<Cmd>, vtx: SyncSender<VIn>) {
     std::thread::Builder::new()
         .name("conexao".into())
-        .spawn(move || Worker { sh, rx, vtx, pair_tx: None, quit: false }.run())
+        .spawn(move || Worker { sh, rx, vtx, pair_tx: None, quit: false, chosen: None, rejected: HashSet::new(), asking: Asking::default(), asked: false, declined: HashSet::new() }.run())
         .expect("thread de conexão");
 }
 
 enum Out {
     Retry(String),
+    /// esperando o usuário escolher o celular
+    Choose,
     Again,
     Idle,
     Quit,
@@ -232,6 +253,15 @@ struct Worker {
     vtx: SyncSender<VIn>,
     pair_tx: Option<Sender<String>>,
     quit: bool,
+    /// celular escolhido pelo usuário: vale até a conexão cair
+    chosen: Option<String>,
+    /// celulares que esqueceram este PC: de fora até parear ou reconectar à mão
+    rejected: HashSet<String>,
+    asking: Asking,
+    /// a janela já apareceu para esta pergunta
+    asked: bool,
+    /// recusados no aviso "também está aberto", nesta conexão
+    declined: HashSet<String>,
 }
 
 /// O que muda entre o modo Wi-Fi e o ADB.
@@ -320,6 +350,9 @@ impl Worker {
         while !self.quit {
             let cfg = self.sh.cfg();
             let audio_on = cfg.audio_enabled && cfg.mode == Mode::Wifi;
+            if cfg.mode != Mode::Wifi || (!cfg.enabled && !audio_on) {
+                self.stop_asking();
+            }
             let out = if !cfg.enabled && !audio_on {
                 self.sh.set(|s| {
                     s.phase = Phase::Paused;
@@ -338,6 +371,8 @@ impl Worker {
                 Out::Quit => break,
                 Out::Again => backoff = 1,
                 Out::Idle => self.wait(None),
+                // procura de novo: se um dos dois fechar, não há mais o que perguntar
+                Out::Choose => self.wait(Some(Duration::from_secs(2))),
                 Out::Retry(msg) => {
                     log(&format!("tentando de novo em {backoff}s: {msg}"));
                     let at = Instant::now() + Duration::from_secs(backoff);
@@ -405,13 +440,43 @@ impl Worker {
                 self.sh.set(|s| s.pair = PairState::Idle);
                 None
             }
-            Cmd::Forget => {
-                self.sh.update_cfg(|c| c.device = None);
+            Cmd::Forget(id) => {
+                self.sh.update_cfg(|c| c.forget(&id));
+                if self.chosen.as_ref() == Some(&id) {
+                    self.chosen = None;
+                }
+                self.asking.clear();
+                let current = self.sh.status().current;
+                // conectado em outro: a conexão dele não tem nada a ver com isso
+                let keep = !current.is_empty() && current != id;
                 self.sh.set(|s| {
-                    s.device_name.clear();
-                    s.device_ip.clear();
+                    s.choices.retain(|f| f.ann.id != id);
+                    s.others.retain(|f| f.ann.id != id);
+                    if s.offer.as_ref().is_some_and(|f| f.ann.id == id) {
+                        s.offer = None;
+                    }
+                    if !keep {
+                        s.device_name.clear();
+                        s.device_ip.clear();
+                    }
                 });
-                Some(Cmd::Forget)
+                (!keep).then_some(Cmd::Forget(id))
+            }
+            Cmd::Choose(id) => {
+                self.rejected.remove(&id);
+                self.chosen = Some(id.clone());
+                Some(Cmd::Choose(id))
+            }
+            Cmd::KeepCurrent => {
+                if let Some(f) = self.sh.status().offer {
+                    self.declined.insert(f.ann.id);
+                    self.sh.set(|s| s.offer = None);
+                }
+                None
+            }
+            Cmd::Reconnect => {
+                self.rejected.clear();
+                Some(Cmd::Reconnect)
             }
             Cmd::Enable(on) => {
                 self.sh.update_cfg(|c| c.enabled = on);
@@ -425,7 +490,7 @@ impl Worker {
         let sh = self.sh.clone();
         std::thread::spawn(move || {
             sh.set(|s| s.scanning = true);
-            let found = net::discover(None, None, Duration::from_millis(2500));
+            let found = net::discover(&[], &[], Reach::Full, Duration::from_millis(2500));
             sh.set(|s| {
                 s.discovered = found;
                 s.scanning = false;
@@ -469,70 +534,173 @@ impl Worker {
                         return;
                     };
                     sh.update_cfg(|c| {
-                        c.device = Some(PairedDevice { id: dev_id, name: name.clone(), key_protected: hex::encode(prot), last_ip: f.ip.to_string() });
+                        c.add_device(PairedDevice { id: dev_id.clone(), name: name.clone(), key_protected: hex::encode(prot), last_ip: f.ip.to_string() });
                         c.mode = Mode::Wifi;
                         c.enabled = true;
                     });
                     log(&format!("pareado com {name}"));
                     sh.set(|s| s.pair = PairState::Done(name));
-                    sh.send(Cmd::Reconnect);
+                    // quem acabou de parear quer usar este
+                    sh.send(Cmd::Choose(dev_id));
                 }
                 Err(e) => sh.set(|s| s.pair = PairState::Failed(e)),
             }
         });
     }
 
+    fn stop_asking(&mut self) {
+        self.asking.clear();
+        self.asked = false;
+        if !self.sh.status().choices.is_empty() {
+            self.sh.set(|s| s.choices.clear());
+        }
+    }
+
+    /// Mostra "Qual celular usar?" e volta a procurar daqui a pouco.
+    fn ask(&mut self, list: Vec<Found>) -> Out {
+        if !self.asking.active() {
+            log(&format!("{} celulares pareados abertos: esperando a escolha", list.len()));
+            self.asking.merge(list.clone());
+        }
+        self.sh.set(|s| {
+            s.phase = Phase::Choosing;
+            s.msg = t("msg.choose").into();
+            s.choices = list;
+            s.device_name.clear();
+            s.device_ip.clear();
+            s.retry_at = None;
+        });
+        // escondida na bandeja, ninguém veria a pergunta: a janela aparece uma vez
+        if !self.asked && self.sh.ctx.get().is_some() {
+            self.asked = true;
+            if !self.sh.ui_visible.load(Ordering::Relaxed) {
+                crate::ui::show_window(&self.sh);
+            }
+        }
+        Out::Choose
+    }
+
     fn wifi(&mut self, cfg: &AppConfig) -> Out {
-        let (Some(dev), Some(key)) = (cfg.device.clone(), cfg.device_key()) else {
+        let usable: Vec<&PairedDevice> = cfg.devices.iter().filter(|d| !self.rejected.contains(&d.id)).collect();
+        if usable.is_empty() {
+            self.stop_asking();
+            let msg = if cfg.devices.is_empty() { "msg.not_paired" } else { "msg.forgotten" };
             self.sh.set(|s| {
                 s.phase = Phase::NotPaired;
-                s.msg = t("msg.not_paired").into();
+                s.msg = t(msg).into();
             });
             return Out::Idle;
-        };
-        self.sh.set(|s| {
-            s.phase = Phase::Searching;
-            s.msg = tf("msg.searching", &[&dev.name]);
-            s.device_name = dev.name.clone();
-        });
-        let found = net::discover(Some(&dev.id), dev.last_ip.parse().ok(), Duration::from_millis(2500));
-        let Some(f) = found.into_iter().find(|f| f.ann.id == dev.id) else {
-            return Out::Retry(t("msg.not_found").into());
-        };
-        if f.ip.to_string() != dev.last_ip {
-            log(&format!("celular mudou de IP: {} -> {}", dev.last_ip, f.ip));
-            self.sh.update_cfg(|c| {
-                if let Some(d) = c.device.as_mut() {
-                    d.last_ip = f.ip.to_string();
+        }
+        let only = if let [d] = usable[..] { Some(d) } else { None };
+        // com a pergunta na tela, a busca repete sem piscar a janela
+        if !self.asking.active() {
+            self.sh.set(|s| {
+                s.phase = Phase::Searching;
+                s.msg = only.map(|d| tf("msg.searching", &[&d.name])).unwrap_or_else(|| t("msg.searching_many").into());
+                s.device_name = only.map(|d| d.name.clone()).unwrap_or_default();
+                if only.is_none() {
+                    s.device_ip.clear();
                 }
             });
         }
+        let ids: Vec<String> = usable.iter().map(|d| d.id.clone()).collect();
+        let ips: Vec<Ipv4Addr> = usable.iter().filter_map(|d| d.last_ip.parse().ok()).collect();
+        let found = net::discover(&ids, &ips, Reach::Full, Duration::from_millis(2500));
+        let mut open = devices::known(&cfg.devices, &found, &self.rejected);
+        if self.asking.active() {
+            open = self.asking.merge(open);
+        }
+        let f = match devices::pick(&open, self.chosen.as_deref()) {
+            Pick::One(f) => f,
+            Pick::Ask(list) => return self.ask(list),
+            Pick::Nobody => {
+                self.stop_asking();
+                return Out::Retry(t(if only.is_some() { "msg.not_found" } else { "msg.not_found_many" }).into());
+            }
+        };
+        self.stop_asking();
+        let (id, ip) = (f.ann.id.clone(), f.ip.to_string());
+        let (Some(dev), Some(key)) = (cfg.devices.iter().find(|d| d.id == id), cfg.key_of(&id)) else {
+            log("a chave guardada deste celular não abre mais neste PC");
+            self.rejected.insert(id);
+            return Out::Again;
+        };
+        if ip != dev.last_ip {
+            log(&format!("celular mudou de IP: {} -> {ip}", dev.last_ip));
+        }
+        if ip != dev.last_ip || cfg.device.as_ref().map(|d| &d.id) != Some(&id) {
+            self.sh.update_cfg(|c| c.use_device(&id, &ip));
+        }
         self.sh.set(|s| {
             s.phase = Phase::Connecting;
-            s.msg = tf("msg.connecting_ip", &[&f.ip]);
-            s.device_ip = f.ip.to_string();
+            s.msg = tf("msg.connecting_ip", &[&ip]);
+            s.device_name = dev.name.clone();
+            s.device_ip = ip.clone();
         });
         let addr = SocketAddr::from((f.ip, f.ann.port));
-        let (sock, opener, sealer, name) = match net::connect_auth(addr, &cfg.pc_id, &cfg.pc_name, &dev.id, &key) {
+        let (sock, opener, sealer, name) = match net::connect_auth(addr, &cfg.pc_id, &cfg.pc_name, &id, &key) {
             Ok(v) => v,
             Err(AuthErr::NotPaired) => {
-                self.sh.set(|s| {
-                    s.phase = Phase::NotPaired;
-                    s.msg = t("msg.forgotten").into();
-                });
-                return Out::Idle;
+                // sem outro pareado, a próxima volta mostra "pareie de novo"
+                log(&format!("{} não reconhece mais este PC", dev.name));
+                self.rejected.insert(id);
+                return Out::Again;
             }
-            Err(AuthErr::Other(e)) => return Out::Retry(e),
+            Err(AuthErr::Other(e)) => {
+                self.chosen = None;
+                return Out::Retry(e);
+            }
         };
-        log(&format!("conectado em {} ({name})", f.ip));
+        log(&format!("conectado em {ip} ({name})"));
         let Ok(rd) = sock.try_clone() else { return Out::Retry(t("msg.open_failed").into()) };
         let alive = Arc::new(AtomicBool::new(true));
         let last_rx = Arc::new(AtomicU64::new(self.sh.now_ms()));
         Self::wifi_reader(self.sh.clone(), rd, opener, self.vtx.clone(), alive.clone(), last_rx.clone());
         let mut link = WifiLink { w: Arc::new(Mutex::new((sock, sealer))) };
-        self.session(&mut link, cfg, alive, last_rx)
+        self.sh.set(|s| s.current = id);
+        let out = self.session(&mut link, cfg, alive, last_rx);
+        self.declined.clear();
+        self.sh.set(|s| {
+            s.current.clear();
+            s.others.clear();
+            s.offer = None;
+        });
+        if matches!(out, Out::Retry(_)) {
+            self.chosen = None;
+        }
+        out
     }
 
+    /// Com o vídeo no ar, vê se outro celular pareado abriu o app (a resposta chega pelo canal).
+    fn peek(&self, tx: &Sender<Vec<Found>>) {
+        let (cfg, current) = (self.sh.cfg(), self.sh.status().current);
+        let rest: Vec<&PairedDevice> = cfg.devices.iter().filter(|d| d.id != current && !self.rejected.contains(&d.id)).collect();
+        if rest.is_empty() {
+            return;
+        }
+        let ids: Vec<String> = rest.iter().map(|d| d.id.clone()).collect();
+        let ips: Vec<Ipv4Addr> = rest.iter().filter_map(|d| d.last_ip.parse().ok()).collect();
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(net::discover(&ids, &ips, Reach::Light, Duration::from_secs(1)));
+        });
+    }
+
+    fn seen_others(&self, found: Vec<Found>) {
+        let st = self.sh.status();
+        let mut others = devices::known(&self.sh.cfg().devices, &found, &self.rejected);
+        others.retain(|f| f.ann.id != st.current);
+        let offer = others.iter().find(|f| !self.declined.contains(&f.ann.id)).cloned();
+        if offer.is_some() && st.offer.is_none() {
+            log("outro celular pareado também está aberto");
+        }
+        if others != st.others || offer != st.offer {
+            self.sh.set(|s| {
+                s.others = others;
+                s.offer = offer;
+            });
+        }
+    }
     fn wifi_reader(sh: Arc<Shared>, mut rd: TcpStream, mut opener: Opener, vtx: SyncSender<VIn>, alive: Arc<AtomicBool>, last_rx: Arc<AtomicU64>) {
         std::thread::Builder::new()
             .name("leitor-wifi".into())
@@ -686,6 +854,8 @@ impl Worker {
         let (mut t_stat, mut t_key, mut t_start) = (Instant::now(), Instant::now(), Instant::now());
         let mut t_log = Instant::now();
         let mut t_alog = Instant::now();
+        let mut t_peek = Instant::now();
+        let (peek_tx, peek_rx) = channel::<Vec<Found>>();
         let (mut f0, mut b0) = (self.sh.frames.load(Ordering::Relaxed), self.sh.bytes.load(Ordering::Relaxed));
         let out = loop {
             match self.rx.recv_timeout(Duration::from_millis(200)) {
@@ -747,6 +917,13 @@ impl Worker {
             }
             if self.sh.now_ms().saturating_sub(last_rx.load(Ordering::Relaxed)) > 6000 {
                 break Out::Retry(t("msg.no_answer").into());
+            }
+            if live_ok && t_peek.elapsed() >= PEEK_EVERY {
+                t_peek = Instant::now();
+                self.peek(&peek_tx);
+            }
+            if let Ok(found) = peek_rx.try_recv() {
+                self.seen_others(found);
             }
             let frames = self.sh.frames.load(Ordering::Relaxed);
             if cam_on && !streaming && frames > start_frames + 2 {
@@ -820,5 +997,181 @@ impl Worker {
             s.streaming_since = None;
         });
         out
+    }
+}
+
+#[cfg(test)]
+#[path = "../../proto/examples/fake_phone.rs"]
+mod fake_phone;
+
+/// O laço de conexão de verdade contra celulares simulados (só dentro deste PC, 127.0.0.x).
+#[cfg(test)]
+mod tests {
+    use super::fake_phone::FakePhone;
+    use super::*;
+
+    const KEY: [u8; 32] = [5; 32];
+
+    fn dev(id: &str, ip: &str) -> PairedDevice {
+        PairedDevice { id: id.into(), name: format!("cel {id}"), key_protected: hex::encode(crate::config::protect(&KEY).unwrap()), last_ip: ip.into() }
+    }
+
+    fn phone(id: &str, ip: &str) -> FakePhone {
+        FakePhone::start(ip, id, &format!("cel {id}"), &[("pc", KEY)]).unwrap()
+    }
+
+    /// PC com estes celulares pareados (id, ip).
+    fn pc(devs: &[(&str, &str)]) -> Arc<Shared> {
+        let mut cfg = AppConfig { pc_id: "pc".into(), ..Default::default() };
+        for (id, ip) in devs {
+            cfg.add_device(dev(id, ip));
+        }
+        let (tx, rx) = channel();
+        let sh = Arc::new(Shared::new(cfg, tx));
+        let (vtx, vrx) = std::sync::mpsc::sync_channel(8);
+        // no lugar do decodificador: conta os quadros
+        let s = sh.clone();
+        std::thread::spawn(move || {
+            for v in vrx {
+                if matches!(v, VIn::Frame(_)) {
+                    s.frames.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+        spawn(sh.clone(), rx, vtx);
+        sh
+    }
+
+    fn until(what: &str, sh: &Arc<Shared>, f: impl Fn(&Status) -> bool) {
+        let t = Instant::now();
+        while !f(&sh.status()) {
+            let s = sh.status();
+            assert!(t.elapsed() < Duration::from_secs(12), "não aconteceu: {what} (fase {:?}, atual {:?}, {})", s.phase, s.current, s.msg);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn live(sh: &Arc<Shared>, id: &str) {
+        until(&format!("ao vivo em {id}"), sh, |s| s.phase == Phase::Streaming && s.current == id);
+    }
+
+    #[test]
+    fn connects_by_itself_to_the_known_phone_that_is_open() {
+        let sh = pc(&[("a", "127.0.0.11"), ("b", "127.0.0.12")]);
+        std::thread::sleep(Duration::from_millis(300));
+        let a = phone("a", "127.0.0.11");
+        live(&sh, "a");
+        assert!(sh.status().choices.is_empty());
+        // trocou de aparelho: fecha um, abre o outro, sem código
+        drop(a);
+        let _b = phone("b", "127.0.0.12");
+        live(&sh, "b");
+        assert_eq!(sh.cfg().device.unwrap().id, "b");
+        assert_eq!(sh.cfg().devices.len(), 2);
+        sh.send(Cmd::Quit);
+    }
+
+    #[test]
+    fn two_open_waits_for_the_choice() {
+        let (a, b) = (phone("a", "127.0.0.21"), phone("b", "127.0.0.22"));
+        let sh = pc(&[("a", "127.0.0.21"), ("b", "127.0.0.22")]);
+        until("perguntar", &sh, |s| s.phase == Phase::Choosing && s.choices.len() == 2);
+        std::thread::sleep(Duration::from_secs(3));
+        assert_eq!(sh.status().phase, Phase::Choosing, "não decide sozinho");
+        assert_eq!(a.0.sessions.load(Ordering::SeqCst) + b.0.sessions.load(Ordering::SeqCst), 0);
+        sh.send(Cmd::Choose("b".into()));
+        live(&sh, "b");
+        assert!(sh.status().choices.is_empty());
+        // o escolhido fechou: sobrou um, conecta sem perguntar
+        drop(b);
+        live(&sh, "a");
+        sh.send(Cmd::Quit);
+    }
+
+    #[test]
+    fn choice_goes_away_when_one_of_them_closes() {
+        let (_a, b) = (phone("a", "127.0.0.31"), phone("b", "127.0.0.32"));
+        let sh = pc(&[("a", "127.0.0.31"), ("b", "127.0.0.32")]);
+        until("perguntar", &sh, |s| s.phase == Phase::Choosing);
+        drop(b);
+        live(&sh, "a");
+        sh.send(Cmd::Quit);
+    }
+
+    #[test]
+    fn second_phone_opening_only_offers_the_switch() {
+        let a = phone("a", "127.0.0.41");
+        let sh = pc(&[("a", "127.0.0.41"), ("b", "127.0.0.42")]);
+        live(&sh, "a");
+        let b = phone("b", "127.0.0.42");
+        until("oferecer o b", &sh, |s| s.offer.as_ref().is_some_and(|f| f.ann.id == "b"));
+        assert_eq!((sh.status().current.as_str(), sh.status().phase), ("a", Phase::Streaming), "a conexão não cai");
+        sh.send(Cmd::KeepCurrent);
+        until("aviso sumir", &sh, |s| s.offer.is_none());
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(sh.status().offer.is_none(), "não insiste");
+        assert_eq!(sh.status().others.len(), 1, "mas dá para trocar pela lista");
+        assert_eq!(a.0.total.load(Ordering::SeqCst), 1, "nunca reconectou");
+        sh.send(Cmd::Choose("b".into()));
+        live(&sh, "b");
+        assert_eq!(b.0.sessions.load(Ordering::SeqCst), 1);
+        sh.send(Cmd::Quit);
+    }
+
+    #[test]
+    fn forgetting_another_phone_does_not_drop_the_connection() {
+        let a = phone("a", "127.0.0.51");
+        let sh = pc(&[("a", "127.0.0.51"), ("b", "127.0.0.52")]);
+        live(&sh, "a");
+        sh.send(Cmd::Forget("b".into()));
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(sh.cfg().devices.len(), 1);
+        live(&sh, "a");
+        assert_eq!(a.0.total.load(Ordering::SeqCst), 1, "nunca reconectou");
+        sh.send(Cmd::Forget("a".into()));
+        until("ficar sem celular", &sh, |s| s.phase == Phase::NotPaired);
+        assert!(sh.cfg().devices.is_empty());
+        sh.send(Cmd::Quit);
+    }
+
+    #[test]
+    fn phone_that_forgot_the_pc_gives_way_to_the_other() {
+        let a = FakePhone::start("127.0.0.61", "a", "cel a", &[]).unwrap();
+        let _b = phone("b", "127.0.0.62");
+        let sh = pc(&[("a", "127.0.0.61"), ("b", "127.0.0.62")]);
+        until("perguntar", &sh, |s| s.phase == Phase::Choosing);
+        sh.send(Cmd::Choose("a".into()));
+        live(&sh, "b");
+        assert_eq!(a.0.total.load(Ordering::SeqCst), 0);
+        sh.send(Cmd::Quit);
+    }
+
+    #[test]
+    fn pairing_a_second_phone_adds_it_and_uses_it() {
+        let _a = phone("a", "127.0.0.71");
+        let sh = pc(&[("a", "127.0.0.71")]);
+        live(&sh, "a");
+        let b = FakePhone::start("127.0.0.72", "b", "cel b", &[]).unwrap();
+        let found = Found {
+            ann: lumicam_proto::Announce { v: 2, id: "b".into(), name: "cel b".into(), port: b.0.port, pairing: true },
+            ip: "127.0.0.72".parse().unwrap(),
+        };
+        let waiting = |s: &Status| matches!(s.pair, PairState::WaitingCode(_));
+        // código errado: nada muda
+        sh.send(Cmd::PairWith(found.clone()));
+        until("pedir o código", &sh, waiting);
+        sh.send(Cmd::PairCode("nao-e".into()));
+        until("recusar", &sh, |s| matches!(s.pair, PairState::Failed(_)));
+        assert_eq!(sh.cfg().devices.len(), 1);
+        assert_eq!(sh.status().current, "a");
+        // código certo
+        sh.send(Cmd::PairWith(found));
+        until("pedir o código", &sh, waiting);
+        let code = b.0.code.lock().unwrap().clone().unwrap();
+        sh.send(Cmd::PairCode(code));
+        live(&sh, "b");
+        let ids: Vec<String> = sh.cfg().devices.into_iter().map(|d| d.id).collect();
+        assert_eq!(ids, ["a", "b"], "o primeiro continua pareado");
+        sh.send(Cmd::Quit);
     }
 }

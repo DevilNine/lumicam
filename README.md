@@ -59,7 +59,8 @@ Each release lists the SHA-256 of both files.
 3. Click **Pair** next to your phone and type the 6-digit code shown on the phone.
 4. Pick **Lumicam Camera** in any app. Done.
 
-From then on the PC finds the phone by itself, even if its IP changes, and only talks to that phone.
+From then on the PC finds the phone by itself, even if its IP changes, and only talks to phones you paired.
+You can pair several: Lumicam connects to the one that is open, and asks which to use only when two are open at once.
 The phone can sit with its screen off (tap **Turn screen dark**): the camera keeps going and the battery lasts much longer.
 
 **Phone as a speaker:** turn on **Sound** in the PC window. Pick **Low latency** (~80 ms, for videos and calls)
