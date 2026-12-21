@@ -36,7 +36,7 @@ It does one job and tries to do it very well:
 - **Spares the phone's battery.** The camera feeds the phone's hardware H.264 encoder directly,
   without passing through the CPU. The PC's sound arrives as plain PCM, so the phone does not decode anything.
 - **Private by design.** Paired with a 6-digit code, end-to-end encrypted, nothing leaves your local network.
-- **One file.** A single portable `Lumicam.exe` (~28 MB) with the virtual camera and the AI model inside it. No installer, no runtime, no account.
+- **One file.** A single portable `Lumicam.exe` (~10 MB) with the virtual camera and the AI model inside it. No installer, no runtime, no account.
 
 ## Download
 
@@ -87,7 +87,7 @@ Command line for scripts and shortcuts: `Lumicam.exe --cmd show|hide|pair|reconn
   stabilization. These run on the phone's camera chip, so the PC spends nothing on them.
 
 **Effects (on the PC)**
-- **AI background:** blur, image or solid color, cut out by MediaPipe Selfie Segmentation running on the CPU (~23 ms per run on its own thread).
+- **AI background:** blur, image or solid color, cut out by MediaPipe Selfie Segmentation running on the CPU (~2 ms per run on its own thread).
   It only runs again when the picture moves (up to 20 times a second) and once a second when you sit still.
   The mask is smoothed more where the picture is still and follows fast where it moved; on **High**, a light wrap lets
   the background light spill a few pixels over your edge, so you no longer look pasted on.
@@ -146,7 +146,7 @@ If you want all of that in one app, use it. Lumicam is narrower on purpose: it o
 | Notifications, SMS, calls, files, mirroring, phone mic | No | Yes |
 | Linux PC | No | Yes |
 | Android version | 11+ (64-bit ARM) | 8.0+ |
-| PC download | One portable `.exe`, ~28 MB | Installer |
+| PC download | One portable `.exe`, ~10 MB | Installer |
 | License | MIT | GPL-3.0 (apps) / MPL-2.0 (core) |
 | Account or cloud | None | None |
 

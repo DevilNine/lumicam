@@ -89,17 +89,30 @@ fn responds(serial: &str) -> bool {
     run(Some(serial), &["shell", "echo", "ok"], 6).contains("ok")
 }
 
+/// Escolhe na saída do `adb devices`. `exact` = só o aparelho que tem este IP; sem ele, o
+/// primeiro que responder.
+fn pick_device(list: &str, ip: &str, exact: bool, responds: &dyn Fn(&str) -> bool, addrs: &dyn Fn(&str) -> String) -> Option<String> {
+    let is_it = |serial: &str| serial.starts_with(&format!("{ip}:")) || addrs(serial).contains(&format!(" {ip}/"));
+    list.lines()
+        .skip(1)
+        .filter(|l| l.contains(" device "))
+        .filter_map(|l| l.split_whitespace().next())
+        .find(|s| (!exact || is_it(s)) && responds(s))
+        .map(String::from)
+}
+
 /// Acha (e conecta se preciso) o celular pelo ADB. Devolve o serial.
-pub fn find_device(ip: &str) -> Result<String, String> {
+///
+/// `exact`: não aceita outro aparelho ligado ao PC, só o deste IP. É o caso de fechar apps no
+/// celular em uso pelo Wi-Fi: com dois aparelhos no ADB, os apps fechados podiam ser os do outro.
+pub fn find_device(ip: &str, exact: bool) -> Result<String, String> {
+    if exact && ip.is_empty() {
+        return Err(crate::i18n::t("msg.adb_searching").into());
+    }
     start_server();
-    for line in run(None, &["devices", "-l"], 10).lines().skip(1) {
-        // qualquer aparelho conectado serve (o primeiro que responder)
-        if line.contains(" device ") {
-            let serial = line.split_whitespace().next().unwrap_or_default().to_string();
-            if responds(&serial) {
-                return Ok(serial);
-            }
-        }
+    let list = run(None, &["devices", "-l"], 10);
+    if let Some(s) = pick_device(&list, ip, exact, &responds, &|s| run(Some(s), &["shell", "ip", "-o", "addr"], 6)) {
+        return Ok(s);
     }
     if !ip.is_empty() {
         let fixed = format!("{ip}:5555");
@@ -228,4 +241,37 @@ impl AdbStream {
 fn rand_u31() -> u32 {
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     ((t as u64 ^ (std::process::id() as u64) << 17) & 0x7FFF_FFFF) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIST: &str = "List of devices attached\n\
+        TABLET01               device product:tab model:Tab transport_id:1\n\
+        FORA01                 offline transport_id:2\n\
+        adb-XY._adb-tls-connect._tcp device product:g54 model:moto transport_id:3\n\
+        192.168.0.77:5555      device product:x model:Outro transport_id:4\n";
+
+    fn addrs(s: &str) -> String {
+        match s {
+            "TABLET01" => "30: wlan0    inet 192.168.0.21/24 brd",
+            "adb-XY._adb-tls-connect._tcp" => "30: wlan0    inet 192.168.0.2/24 brd",
+            _ => "",
+        }
+        .into()
+    }
+
+    /// Fechar apps vale só para o celular em uso, mesmo com outro aparelho antes dele na lista.
+    #[test]
+    fn heavy_apps_only_touch_the_phone_in_use() {
+        let pick = |ip: &str, exact| pick_device(LIST, ip, exact, &|_| true, &addrs);
+        assert_eq!(pick("192.168.0.2", true).as_deref(), Some("adb-XY._adb-tls-connect._tcp"));
+        assert_eq!(pick("192.168.0.77", true).as_deref(), Some("192.168.0.77:5555"));
+        // o aparelho do IP não está no ADB: nenhum outro serve no lugar dele
+        assert_eq!(pick("192.168.0.9", true), None);
+        assert!(find_device("", true).is_err());
+        // modo ADB: continua pegando o primeiro que responder
+        assert_eq!(pick("192.168.0.2", false).as_deref(), Some("TABLET01"));
+    }
 }

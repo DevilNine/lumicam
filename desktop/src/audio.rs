@@ -122,20 +122,7 @@ pub fn start(sh: Arc<Shared>, writer: Writer, mode: AudioMode, device_id: String
         std::thread::Builder::new()
             .name("audio-captura".into())
             .spawn(move || {
-                // a saída padrão pode mudar (fone, HDMI): a captura reabre na nova
-                while !stop.load(Ordering::Relaxed) {
-                    if let Err(e) = capture(&stop, &meter, mode, &device_id, &tx) {
-                        log(&format!("áudio: {e}"));
-                        *meter.error.lock().unwrap() = e;
-                        // espera um pouco antes de tentar de novo (saída desconectada etc.)
-                        for _ in 0..20 {
-                            if stop.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(100));
-                        }
-                    }
-                }
+                keep_capturing(&stop, &meter, || capture(&stop, &meter, mode, &device_id, &tx));
                 meter.running.store(false, Ordering::Relaxed);
                 meter.level.store(0, Ordering::Relaxed);
             })
@@ -144,8 +131,36 @@ pub fn start(sh: Arc<Shared>, writer: Writer, mode: AudioMode, device_id: String
     AudioTx { stop, threads: vec![capture, sender] }
 }
 
-/// Uma sessão de captura. Volta Ok quando a saída padrão mudou (para reabrir) ou ao parar.
-fn capture(stop: &AtomicBool, meter: &AudioMeter, mode: AudioMode, device_id: &str, tx: &std::sync::mpsc::SyncSender<Vec<u8>>) -> Result<(), String> {
+/// Por que uma sessão de captura terminou sem erro.
+enum End {
+    /// a saída padrão mudou (fone, HDMI), ou mandaram parar
+    Reopen,
+    /// quem envia para o celular já saiu (a rede caiu): não há para quem capturar
+    Closed,
+}
+
+fn keep_capturing(stop: &AtomicBool, meter: &AudioMeter, mut capture: impl FnMut() -> Result<End, String>) {
+    while !stop.load(Ordering::Relaxed) {
+        match capture() {
+            Ok(End::Reopen) => {}
+            Ok(End::Closed) => return,
+            Err(e) => {
+                log(&format!("áudio: {e}"));
+                *meter.error.lock().unwrap() = e;
+                // espera um pouco antes de tentar de novo (saída desconectada etc.)
+                for _ in 0..20 {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+    }
+}
+
+/// Uma sessão de captura.
+fn capture(stop: &AtomicBool, meter: &AudioMeter, mode: AudioMode, device_id: &str, tx: &std::sync::mpsc::SyncSender<Vec<u8>>) -> Result<End, String> {
     use wasapi::*;
     let _ = initialize_mta();
     let en = DeviceEnumerator::new().map_err(|e| e.to_string())?;
@@ -190,7 +205,7 @@ fn capture(stop: &AtomicBool, meter: &AudioMeter, mode: AudioMode, device_id: &s
                 Err(TrySendError::Full(_)) => {
                     meter.dropped.fetch_add(1, Ordering::Relaxed);
                 }
-                Err(TrySendError::Disconnected(_)) => return Ok(()),
+                Err(TrySendError::Disconnected(_)) => return Ok(End::Closed),
             }
         }
         if follow_default && last_check.elapsed() > Duration::from_secs(2) {
@@ -199,11 +214,34 @@ fn capture(stop: &AtomicBool, meter: &AudioMeter, mode: AudioMode, device_id: &s
                 if d.get_id().unwrap_or_default() != dev_id {
                     log("áudio: a saída padrão mudou, reabrindo");
                     let _ = client.stop_stream();
-                    return Ok(());
+                    return Ok(End::Reopen);
                 }
             }
         }
     }
     let _ = client.stop_stream();
-    Ok(())
+    Ok(End::Reopen)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A rede caiu e o envio saiu: a captura termina, em vez de reabrir a saída de som sem parar.
+    #[test]
+    fn capture_ends_when_the_sender_is_gone() {
+        let (stop, meter) = (Arc::new(AtomicBool::new(false)), AudioMeter::default());
+        let s = stop.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            s.store(true, Ordering::Relaxed);
+        });
+        let mut opened = 0;
+        keep_capturing(&stop, &meter, || {
+            opened += 1;
+            std::thread::sleep(Duration::from_millis(5));
+            Ok(End::Closed)
+        });
+        assert_eq!(opened, 1, "reabriu a captura sem ter para quem mandar");
+    }
 }

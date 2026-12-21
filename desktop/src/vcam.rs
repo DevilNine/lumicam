@@ -11,6 +11,7 @@
 //!
 //! Instalação: os dois binários vêm embutidos neste .exe. Na primeira vez o Lumicam se reabre como
 //! administrador (`--install-camera`), copia para `%ProgramFiles%\Lumicam` e registra a DLL.
+use crate::i18n::{t, tf};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -101,7 +102,7 @@ pub fn request_install() -> Result<(), String> {
     if installed() {
         Ok(())
     } else {
-        Err("a instalação da câmera não terminou (permissão negada?)".into())
+        Err(t("vc.not_done").into())
     }
 }
 
@@ -124,14 +125,14 @@ pub fn run_elevated(arg: &str) -> Result<(), String> {
     info.nShow = 0;
     unsafe {
         if ShellExecuteExW(&mut info) == 0 || info.hProcess.is_null() {
-            return Err("o Windows não deixou abrir como administrador".into());
+            return Err(t("vc.no_admin").into());
         }
         WaitForSingleObject(info.hProcess, INFINITE);
         let mut code = 1u32;
         GetExitCodeProcess(info.hProcess, &mut code);
         CloseHandle(info.hProcess);
         if code != 0 {
-            return Err(format!("instalador saiu com código {code}"));
+            return Err(tf("vc.exit", &[&code]));
         }
     }
     Ok(())
@@ -141,13 +142,13 @@ pub fn run_elevated(arg: &str) -> Result<(), String> {
 /// que não estejam em uso.
 pub fn install_elevated() -> Result<(), String> {
     let dir = install_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("criar {}: {e}", dir.display()))?;
+    std::fs::create_dir_all(&dir).map_err(|e| tf("vc.write", &[&dir.display(), &e]))?;
     let (host, dll) = (host_path(), dll_path());
     if !host.exists() {
-        std::fs::write(&host, HOST_BIN).map_err(|e| format!("gravar {}: {e}", host.display()))?;
+        std::fs::write(&host, HOST_BIN).map_err(|e| tf("vc.write", &[&host.display(), &e]))?;
     }
     if !dll.exists() {
-        std::fs::write(&dll, DLL_BIN).map_err(|e| format!("gravar {}: {e}", dll.display()))?;
+        std::fs::write(&dll, DLL_BIN).map_err(|e| tf("vc.write", &[&dll.display(), &e]))?;
     }
     regsvr32(&dll, false)?;
     // atalho no menu Iniciar de todos os usuários (pesquisável); falhar aqui não impede a câmera
@@ -197,7 +198,7 @@ fn regsvr32(dll: &std::path::Path, unregister: bool) -> Result<(), String> {
     if st.success() {
         Ok(())
     } else {
-        Err(format!("regsvr32 falhou ({st})"))
+        Err(tf("vc.register", &[&st]))
     }
 }
 
@@ -218,21 +219,29 @@ impl Shm {
             let sddl = w("D:P(A;;GA;;;SY)(A;;GA;;;LS)(A;;GA;;;BA)(A;;GA;;;OW)");
             let mut psd: windows_sys::Win32::Security::PSECURITY_DESCRIPTOR = std::ptr::null_mut();
             if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut psd, std::ptr::null_mut()) == 0 {
-                return Err(format!("permissões da câmera: {}", std::io::Error::last_os_error()));
+                return Err(tf("vc.memory", &[&std::io::Error::last_os_error()]));
             }
             let sa = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: psd, bInheritHandle: 0 };
             // Local\ (sessão do usuário): Global\ exige SeCreateGlobalPrivilege, que só admin tem
             // ("Acesso negado (os error 5)" com UAC ligado). A DLL do serviço acha em Session\<n>\.
+            #[cfg(not(test))]
             let name = w(&crate::config::scoped("Local\\LumicamFrames"));
+            // cada teste com a sua: nunca a do Lumicam instalado
+            #[cfg(test)]
+            let name = {
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                w(&format!("Local\\LumicamFrames-teste-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))
+            };
             let h = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa, PAGE_READWRITE, 0, SIZE as u32, name.as_ptr());
             windows_sys::Win32::Foundation::LocalFree(psd);
             if h.is_null() {
-                return Err(format!("memória da câmera: {}", std::io::Error::last_os_error()));
+                return Err(tf("vc.memory", &[&std::io::Error::last_os_error()]));
             }
             let view = MapViewOfFile(h, FILE_MAP_WRITE, 0, 0, SIZE);
             if view.Value.is_null() {
+                let e = std::io::Error::last_os_error();
                 CloseHandle(h);
-                return Err("não mapeei a memória da câmera".into());
+                return Err(tf("vc.memory", &[&e]));
             }
             let base = view.Value as *mut u8;
             let hdr = base as *mut u32;
@@ -247,12 +256,18 @@ impl Shm {
         }
     }
 
-    /// NV12 para escrever o próximo quadro.
-    pub fn nv12(&mut self) -> &mut [u8] {
-        unsafe { std::slice::from_raw_parts_mut(self.base.add(HDR), NV12) }
+    /// O que está na memória da câmera agora.
+    #[cfg(test)]
+    pub fn nv12(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.base.add(HDR), NV12) }
     }
 
-    pub fn publish(&mut self) {
+    /// Entrega um quadro pronto. A DLL lê esta memória sem trava, a qualquer momento: aqui só pode
+    /// entrar imagem que já passou pelos efeitos, nunca um rascunho.
+    pub fn publish(&mut self, frame: &[u8]) {
+        assert_eq!(frame.len(), NV12);
+        // SAFETY: a memória mapeada tem HDR + NV12 bytes
+        unsafe { std::ptr::copy_nonoverlapping(frame.as_ptr(), self.base.add(HDR), NV12) };
         self.seq += 1;
         unsafe { (self.base.add(16) as *mut u64).write_volatile(self.seq) };
     }
@@ -291,7 +306,7 @@ impl Host {
         std::thread::sleep(Duration::from_millis(800));
         if let Some(st) = self.child.as_mut().and_then(|c| c.try_wait().ok().flatten()) {
             self.child = None;
-            return Err(format!("a câmera do Windows não subiu (código {st})"));
+            return Err(tf("vc.no_start", &[&st]));
         }
         Ok(())
     }

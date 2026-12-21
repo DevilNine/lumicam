@@ -120,10 +120,10 @@ pub fn connect_auth(addr: SocketAddr, pc_id: &str, pc_name: &str, dev_id: &str, 
     match read_json::<Hs>(&mut s)? {
         Hs::Challenge { device_id, name, nonce: np, mac } => {
             if device_id != dev_id {
-                return Err(AuthErr::Other("outro aparelho respondeu nesse endereço".into()));
+                return Err(AuthErr::Other(crate::i18n::t("net.other_device").into()));
             }
             if !auth::check(&auth::phone_mac(key, pc_id, dev_id, &nc, &np), &mac) {
-                return Err(AuthErr::Other("o aparelho não provou a chave (não é o celular pareado)".into()));
+                return Err(AuthErr::Other(crate::i18n::t("net.no_proof").into()));
             }
             write_json(&mut s, &Hs::Response { mac: auth::pc_mac(key, pc_id, dev_id, &nc, &np) })?;
             let (k_out, k_in) = auth::session_keys(key, &nc, &np);
@@ -131,7 +131,7 @@ pub fn connect_auth(addr: SocketAddr, pc_id: &str, pc_name: &str, dev_id: &str, 
         }
         Hs::Error { code, .. } if code == "not_paired" => Err(AuthErr::NotPaired),
         Hs::Error { code, .. } => Err(AuthErr::Other(phone_err(&code))),
-        _ => Err(AuthErr::Other("resposta inesperada do celular".into())),
+        _ => Err(AuthErr::Other(crate::i18n::t("net.unexpected").into())),
     }
 }
 
@@ -144,16 +144,16 @@ pub struct PairStarted {
 
 /// Abre o pareamento: o celular mostra um código na tela.
 pub fn pair_begin(addr: SocketAddr, pc_id: &str, pc_name: &str) -> Result<PairStarted, String> {
-    let mut s = open(addr, 8).map_err(|e| format!("não conectei no celular: {e}"))?;
+    let mut s = open(addr, 8).map_err(|e| crate::i18n::tf("net.connect", &[&e]))?;
     write_json(&mut s, &Hs::Hello { v: VERSION, pc_id: pc_id.into(), pc_name: pc_name.into(), pair: true, nonce: random_hex(16) })
         .map_err(|e| e.to_string())?;
     match read_json::<Hs>(&mut s).map_err(|e| e.to_string())? {
         Hs::PairStart { device_id, name, spake } => {
-            let phone_msg = hex::decode(spake).map_err(|_| "resposta inválida".to_string())?;
+            let phone_msg = hex::decode(spake).map_err(|_| crate::i18n::t("net.unexpected").to_string())?;
             Ok(PairStarted { stream: s, device_id, name, phone_msg })
         }
         Hs::Error { code, .. } => Err(phone_err(&code)),
-        _ => Err("resposta inesperada do celular".into()),
+        _ => Err(crate::i18n::t("net.unexpected").into()),
     }
 }
 
@@ -161,13 +161,13 @@ pub fn pair_begin(addr: SocketAddr, pc_id: &str, pc_name: &str) -> Result<PairSt
 pub fn pair_finish(mut p: PairStarted, code: &str, pc_id: &str) -> Result<[u8; 32], String> {
     let side = pair::Side::pc(code, pc_id, &p.device_id);
     write_json(&mut p.stream, &Hs::PairSpake { spake: hex::encode(&side.msg) }).map_err(|e| e.to_string())?;
-    let key = side.finish(&p.phone_msg).ok_or("falha no cálculo do pareamento")?;
+    let key = side.finish(&p.phone_msg).ok_or(crate::i18n::t("net.pair_math"))?;
     write_json(&mut p.stream, &Hs::PairConfirm { mac: pair::confirm_pc(&key) }).map_err(|e| e.to_string())?;
     match read_json::<Hs>(&mut p.stream) {
         Ok(Hs::PairOk { mac }) if pair::check(&pair::confirm_phone(&key), &mac) => Ok(key),
-        Ok(Hs::PairOk { .. }) => Err("o celular respondeu com chave diferente".into()),
+        Ok(Hs::PairOk { .. }) => Err(crate::i18n::t("net.other_key").into()),
         Ok(Hs::Error { code, .. }) => Err(phone_err(&code)),
-        Ok(_) => Err("resposta inesperada".into()),
+        Ok(_) => Err(crate::i18n::t("net.unexpected").into()),
         Err(_) => Err(crate::i18n::t("pair.wrong_code").into()),
     }
 }

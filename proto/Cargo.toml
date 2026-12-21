@@ -13,3 +13,7 @@ chacha20poly1305 = "0.10"
 spake2 = "0.4"
 rand = "0.8"
 hex = "0.4"
+
+# só o celular simulado (examples/fake_phone.rs)
+[dev-dependencies]
+openh264 = "0.9"

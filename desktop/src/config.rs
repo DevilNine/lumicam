@@ -122,7 +122,7 @@ impl AppConfig {
                 }
             }
         }
-        let mut c = std::fs::read(&p).ok().and_then(|b| AppConfig::parse(&b)).unwrap_or_default();
+        let mut c = AppConfig::read_from(&dir());
         if c.pc_id.is_empty() {
             c.pc_id = lumicam_proto::random_hex(8);
             c.save();
@@ -130,12 +130,43 @@ impl AppConfig {
         c
     }
 
+    fn read_from(d: &std::path::Path) -> AppConfig {
+        let (p, bak) = (d.join("config.json"), d.join("config.bak"));
+        match std::fs::read(&p) {
+            Ok(b) => match AppConfig::parse(&b) {
+                Some(c) => {
+                    // guarda a última que abriu: é daqui que os pareamentos voltam
+                    if std::fs::read(&bak).ok().as_ref() != Some(&b) {
+                        let _ = std::fs::write(&bak, &b);
+                    }
+                    return c;
+                }
+                None => {
+                    crate::log("config.json não abre: guardado em config-corrompido.json, voltando para a cópia anterior");
+                    let _ = std::fs::rename(&p, d.join("config-corrompido.json"));
+                }
+            },
+            // primeira vez: não há o que recuperar
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return AppConfig::default(),
+            Err(e) => crate::log(&format!("config.json: {e}")),
+        }
+        std::fs::read(&bak).ok().and_then(|b| AppConfig::parse(&b)).unwrap_or_default()
+    }
+
     pub fn save(&self) {
-        let d = dir();
-        let _ = std::fs::create_dir_all(&d);
+        self.save_to(&dir());
+    }
+
+    fn save_to(&self, d: &std::path::Path) {
+        let _ = std::fs::create_dir_all(d);
         let tmp = d.join("config.tmp");
         if let Ok(b) = serde_json::to_vec_pretty(self) {
-            if std::fs::write(&tmp, b).is_ok() {
+            // no disco antes de trocar: sem isso, uma queda de luz podia deixar o arquivo zerado
+            let written = std::fs::File::create(&tmp).and_then(|mut f| {
+                std::io::Write::write_all(&mut f, &b)?;
+                f.sync_all()
+            });
+            if written.is_ok() {
                 let _ = std::fs::rename(&tmp, d.join("config.json"));
             }
         }
@@ -334,6 +365,27 @@ mod tests {
         assert_eq!(c.devices[1].last_ip, "192.168.0.9");
         c.use_device("desconhecido", "1.2.3.4");
         assert_eq!(cur(&c), Some("a"));
+    }
+
+    /// Falta de luz no meio da gravação deixa o arquivo zerado ou cortado: os pareamentos voltam
+    /// da cópia anterior e o arquivo ruim fica guardado.
+    #[test]
+    fn broken_config_does_not_lose_the_phones() {
+        for broken in [&b""[..], &[0u8; 300][..], &br#"{"pc_id":"pc1","devices":[{"id":"a","na"#[..]] {
+            let d = std::env::temp_dir().join(format!("lumicam-cfg-{}-{}", std::process::id(), broken.len()));
+            let _ = std::fs::remove_dir_all(&d);
+            let mut c = AppConfig { pc_id: "pc1".into(), ..Default::default() };
+            c.add_device(dev("a", "k1"));
+            c.save_to(&d);
+            assert_eq!(ids(&AppConfig::read_from(&d)), ["a"]);
+            std::fs::write(d.join("config.json"), broken).unwrap();
+            let again = AppConfig::read_from(&d);
+            assert_eq!((again.pc_id.as_str(), ids(&again)), ("pc1", vec!["a"]), "perdeu o pareamento");
+            again.save_to(&d);
+            assert_eq!(std::fs::read(d.join("config-corrompido.json")).unwrap(), broken, "o arquivo ruim não foi guardado");
+            assert_eq!(ids(&AppConfig::read_from(&d)), ["a"]);
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 
     #[test]

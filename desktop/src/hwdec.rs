@@ -36,6 +36,8 @@ pub struct MfDecoder {
     /// tamanho do quadro alocado (com enchimento)
     full: (usize, usize),
     ts: i64,
+    /// saída da decodificação na CPU: a mesma a cada quadro (3 MB)
+    own: Option<IMFSample>,
 }
 
 fn gpu_manager() -> windows::core::Result<IMFDXGIDeviceManager> {
@@ -91,7 +93,7 @@ impl MfDecoder {
             it.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
             it.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
             mft.SetInputType(0, &it, 0)?;
-            let mut d = MfDecoder { mft, _mgr: mgr, gpu, provides_samples: false, told: Default::default(), out_size: 0, vis: (0, 0), full: (0, 0), ts: 0 };
+            let mut d = MfDecoder { mft, _mgr: mgr, gpu, provides_samples: false, told: Default::default(), out_size: 0, vis: (0, 0), full: (0, 0), ts: 0, own: None };
             d.set_output()?;
             d.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             d.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
@@ -119,6 +121,7 @@ impl MfDecoder {
                     let f = MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32;
                     self.provides_samples = info.dwFlags & f != 0;
                     self.out_size = info.cbSize;
+                    self.own = None;
                     return Ok(());
                 }
                 i += 1;
@@ -127,8 +130,8 @@ impl MfDecoder {
     }
 
     /// Entrega um pedaço de H.264 Annex-B (um quadro inteiro ou NALs soltos) e devolve os
-    /// quadros que ficaram prontos (normalmente 0 ou 1).
-    pub fn decode(&mut self, data: &[u8]) -> windows::core::Result<Vec<Nv12>> {
+    /// quadros que ficaram prontos (normalmente 0 ou 1). `spare` dá um buffer já usado, ou vazio.
+    pub fn decode(&mut self, data: &[u8], spare: &mut dyn FnMut() -> Vec<u8>) -> windows::core::Result<Vec<Nv12>> {
         let mut out = Vec::new();
         unsafe {
             let sample = MFCreateSample()?;
@@ -147,28 +150,34 @@ impl MfDecoder {
                     Ok(()) => break,
                     Err(e) if e.code() == MF_E_NOTACCEPTING => {
                         // fila cheia: tira o que estiver pronto e tenta de novo
-                        if !self.drain(&mut out)? {
+                        if !self.drain(&mut out, spare)? {
                             return Err(e);
                         }
                     }
                     Err(e) => return Err(e),
                 }
             }
-            self.drain(&mut out)?;
+            self.drain(&mut out, spare)?;
         }
         Ok(out)
     }
 
     /// Puxa todos os quadros prontos. Devolve se puxou algum.
-    unsafe fn drain(&mut self, out: &mut Vec<Nv12>) -> windows::core::Result<bool> {
+    unsafe fn drain(&mut self, out: &mut Vec<Nv12>, spare: &mut dyn FnMut() -> Vec<u8>) -> windows::core::Result<bool> {
         let mut got = false;
         loop {
             let own = if self.provides_samples {
                 None
             } else {
-                let s = MFCreateSample()?;
-                s.AddBuffer(&MFCreateMemoryBuffer(self.out_size.max((self.full.0 * self.full.1 * 3 / 2) as u32))?)?;
-                Some(s)
+                if let Some(s) = &self.own {
+                    // ainda marcado como cheio, o decodificador recusa
+                    s.GetBufferByIndex(0)?.SetCurrentLength(0)?;
+                } else {
+                    let s = MFCreateSample()?;
+                    s.AddBuffer(&MFCreateMemoryBuffer(self.out_size.max((self.full.0 * self.full.1 * 3 / 2) as u32))?)?;
+                    self.own = Some(s);
+                }
+                self.own.clone()
             };
             let mut ob = [MFT_OUTPUT_DATA_BUFFER { dwStreamID: 0, pSample: ManuallyDrop::new(own), dwStatus: 0, pEvents: ManuallyDrop::new(None) }];
             let mut status = 0u32;
@@ -178,7 +187,7 @@ impl MfDecoder {
             match r {
                 Ok(()) => {
                     if let Some(s) = sample {
-                        if let Some(f) = self.read(&s)? {
+                        if let Some(f) = self.read(&s, spare)? {
                             out.push(f);
                             got = true;
                         }
@@ -191,7 +200,7 @@ impl MfDecoder {
         }
     }
 
-    unsafe fn read(&self, s: &IMFSample) -> windows::core::Result<Option<Nv12>> {
+    unsafe fn read(&self, s: &IMFSample, spare: &mut dyn FnMut() -> Vec<u8>) -> windows::core::Result<Option<Nv12>> {
         let (w, h) = self.vis;
         if w == 0 || h == 0 {
             return Ok(None);
@@ -201,7 +210,8 @@ impl MfDecoder {
             crate::log(&format!("decodificador: quadros saem {}", if on_gpu { "da memória da placa" } else { "da memória comum (decodificação na CPU)" }));
         }
         let buf = s.ConvertToContiguousBuffer()?;
-        let mut data = vec![0u8; w * h * 3 / 2];
+        let mut data = spare();
+        data.resize(w * h * 3 / 2, 0);
         let dst = data.as_mut_ptr();
         // o plano UV começa depois de todas as linhas alocadas de Y (com o enchimento)
         let copy = |base: *const u8, pitch: usize, rows_y: usize| {
@@ -301,7 +311,7 @@ mod tests {
             let mut frames = vec![];
             let mut first = None;
             for (i, au) in aus.iter().enumerate() {
-                let got = d.decode(au).unwrap();
+                let got = d.decode(au, &mut Vec::new).unwrap();
                 if first.is_none() && !got.is_empty() {
                     first = Some(i);
                 }
@@ -357,7 +367,7 @@ mod tests {
             let (c0, t0) = (cpu_ms(), std::time::Instant::now());
             let mut got = 0;
             for au in &aus {
-                got += d.decode(au).unwrap().len();
+                got += d.decode(au, &mut Vec::new).unwrap().len();
             }
             println!("{name} (gpu={}): {:.2} ms CPU por quadro, {:.2} ms relógio, {got}/{n} quadros", d.gpu, (cpu_ms() - c0) / n as f64, t0.elapsed().as_secs_f64() * 1000.0 / n as f64);
         }

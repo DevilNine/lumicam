@@ -361,7 +361,7 @@ pub fn state() -> std::sync::MutexGuard<'static, State> {
 }
 
 fn repaint(sh: &crate::core::Shared) {
-    if let Some(c) = sh.ctx.get() {
+    if let Some(c) = sh.window() {
         c.request_repaint();
     }
 }
@@ -372,11 +372,11 @@ fn device(sh: &crate::core::Shared) -> Result<String, &'static str> {
         return Err("hv.no_adb");
     }
     let cfg = sh.cfg();
-    let ip = match cfg.mode {
-        crate::config::Mode::Adb => cfg.adb_ip.clone(),
-        crate::config::Mode::Wifi => cfg.device.as_ref().map(|d| d.last_ip.clone()).unwrap_or_default(),
+    let (ip, exact) = match cfg.mode {
+        crate::config::Mode::Adb => (cfg.adb_ip.clone(), false),
+        crate::config::Mode::Wifi => (cfg.device.as_ref().map(|d| d.last_ip.clone()).unwrap_or_default(), true),
     };
-    crate::adb::find_device(&ip).map_err(|_| "hv.no_device")
+    crate::adb::find_device(&ip, exact).map_err(|_| "hv.no_device")
 }
 
 fn mem_line(r: &Report) -> String {
@@ -475,6 +475,12 @@ pub fn finish() {
     st.done = false;
 }
 
+/// Espera até a próxima verificação. A varredura completa (`SCAN`) custa vários segundos de CPU do
+/// celular: num aparelho sempre apertado, repetir a cada minuto sem novidade só o deixava pior.
+fn after_scan(news: bool) -> std::time::Duration {
+    std::time::Duration::from_secs(if news { 60 } else { 600 })
+}
+
 /// Verificação automática: com o vídeo ou o som ligados, olha a memória e a temperatura do
 /// celular a cada minuto; se ele estiver apertado, procura os apps pesados e pede para fechar.
 pub fn spawn_watch(sh: std::sync::Arc<crate::core::Shared>) {
@@ -517,6 +523,7 @@ pub fn spawn_watch(sh: std::sync::Arc<crate::core::Shared>) {
                 let now: HashSet<String> = r.apps.iter().map(|a| a.pkg.clone()).collect();
                 st.dismissed.retain(|p| now.contains(p));
                 let new = r.apps.iter().any(|a| !st.dismissed.contains(&a.pkg));
+                next = Instant::now() + after_scan(new);
                 if new {
                     crate::log(&format!("celular apertado ({} kB livres, térmico {}): pedindo para fechar {}", r.mem_avail_kb, r.thermal, r.apps.iter().map(|a| a.pkg.as_str()).collect::<Vec<_>>().join(", ")));
                     st.msg = mem_line(&r);
@@ -534,6 +541,12 @@ pub fn spawn_watch(sh: std::sync::Arc<crate::core::Shared>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nothing_new_waits_longer() {
+        assert_eq!(after_scan(true).as_secs(), 60);
+        assert_eq!(after_scan(false).as_secs(), 600);
+    }
 
     // Trechos no formato real de um Moto G54 com Android 16 (12/12/2026); pacotes trocados por
     // apps conhecidos para não expor a lista de apps de ninguém.

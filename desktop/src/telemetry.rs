@@ -84,18 +84,39 @@ fn is_error(line: &str) -> bool {
     ["erro", "falh", "error", "fail", "não consegui", "panic"].iter().any(|k| l.contains(k))
 }
 
+const HIDDEN: &str = "<oculto>";
+
+/// Onde `what` aparece em `s` a partir de `from`, sem diferenciar maiúsculas.
+fn find_any_case(s: &str, what: &str, from: usize) -> Option<(usize, usize)> {
+    let what: Vec<char> = what.chars().flat_map(char::to_lowercase).collect();
+    s[from..].char_indices().find_map(|(i, _)| {
+        let (start, mut n) = (from + i, 0);
+        for (j, c) in s[start..].char_indices() {
+            for l in c.to_lowercase() {
+                if what.get(n) != Some(&l) {
+                    return None;
+                }
+                n += 1;
+            }
+            if n == what.len() {
+                return Some((start, start + j + c.len_utf8()));
+            }
+        }
+        None
+    })
+}
+
 /// Tira do texto: IPs, sequências longas de hex (chaves, ids), caminhos da pasta do usuário e
 /// os nomes passados em `private`.
 pub fn scrub(s: &str, private: &[String]) -> String {
     let mut out = s.to_string();
     for p in private.iter().filter(|p| p.len() >= 2) {
         // sem diferenciar maiúsculas
-        loop {
-            let low = out.to_lowercase();
-            match low.find(&p.to_lowercase()) {
-                Some(i) if out.is_char_boundary(i) && out.is_char_boundary(i + p.len()) => out.replace_range(i..i + p.len(), "<oculto>"),
-                _ => break,
-            }
+        let mut from = 0;
+        // marca provisória de um caractere só: nenhum nome da lista pode ser pedaço dela
+        while let Some((a, b)) = find_any_case(&out, p, from) {
+            out.replace_range(a..b, "\u{1}");
+            from = a + 1;
         }
     }
     // tokens: IPv4 (com ou sem porta) e hex longo
@@ -118,6 +139,9 @@ pub fn scrub(s: &str, private: &[String]) -> String {
     for c in out.chars() {
         if c.is_ascii_alphanumeric() || c == '.' || c == ':' {
             tok.push(c);
+        } else if c == '\u{1}' {
+            flush(&mut tok, &mut res);
+            res.push_str(HIDDEN);
         } else {
             flush(&mut tok, &mut res);
             res.push(c);
@@ -184,8 +208,7 @@ fn report_path() -> PathBuf {
     crate::config::dir().join("relatorio-desempenho.md")
 }
 
-fn private_words(sh: &Shared) -> Vec<String> {
-    let cfg = sh.cfg();
+fn private_words(cfg: &crate::config::AppConfig) -> Vec<String> {
     let mut v = vec![cfg.pc_name.clone(), cfg.pc_id.clone()];
     for k in ["COMPUTERNAME", "USERNAME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"] {
         if let Ok(x) = std::env::var(k) {
@@ -201,10 +224,25 @@ fn private_words(sh: &Shared) -> Vec<String> {
     v
 }
 
+/// A configuração mudou: um celular pareado agora também tem nome a esconder. Os antigos ficam
+/// na lista, porque ainda podem aparecer numa linha de erro.
+pub fn config_changed(cfg: &crate::config::AppConfig) {
+    if !ON.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut g = PRIVATE.lock().unwrap();
+    for w in private_words(cfg) {
+        if !g.contains(&w) {
+            g.push(w);
+        }
+    }
+    g.sort_by_key(|s| std::cmp::Reverse(s.len()));
+}
+
 /// Liga/desliga a coleta. Desligar apaga o que foi coletado e o relatório.
 pub fn set_enabled(sh: &Shared, on: bool) {
     ON.store(on, Ordering::Relaxed);
-    *PRIVATE.lock().unwrap() = private_words(sh);
+    *PRIVATE.lock().unwrap() = private_words(&sh.cfg());
     if !on {
         *SUMMARY.lock().unwrap() = None;
         ERRORS.lock().unwrap().clear();
@@ -357,6 +395,30 @@ mod tests {
         // números comuns continuam
         let s = scrub("vídeo (10 s): 300 pacotes, 1920x1080, versão 2.1.3", &p);
         assert!(s.contains("300 pacotes") && s.contains("1920x1080") && s.contains("2.1.3"), "{s}");
+    }
+
+    /// Nome que é um pedaço de "<oculto>": trocava para sempre.
+    #[test]
+    fn scrub_ends_when_the_name_is_part_of_the_mark() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(scrub("falha em TO, cul e OCULTO", &["oculto".into(), "cul".into(), "to".into()])));
+        let s = rx.recv_timeout(Duration::from_secs(2)).expect("não terminou");
+        assert_eq!(s, "falha em <oculto>, <oculto> e <oculto>");
+        // acento e maiúscula que muda de tamanho não atrapalham a posição
+        assert_eq!(scrub("erro no İ do JOSÉ aqui", &["josé".into()]), "erro no İ do <oculto> aqui");
+    }
+
+    /// Celular pareado depois de ligar o relatório: o nome dele também some.
+    #[test]
+    fn phone_paired_later_is_hidden_too() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let sh = Shared::new(crate::config::AppConfig::default(), tx);
+        set_enabled(&sh, true);
+        sh.update_cfg(|c| c.add_device(crate::config::PairedDevice { id: "id9".into(), name: "Celular da Ana".into(), key_protected: String::new(), last_ip: String::new() }));
+        log_line("10:00:00 erro falando com Celular da Ana\n");
+        let r = report(&sh);
+        set_enabled(&sh, false);
+        assert!(r.contains("erro falando com") && !r.contains("Ana"), "{r}");
     }
 
     #[test]

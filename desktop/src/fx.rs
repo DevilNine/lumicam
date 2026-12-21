@@ -6,12 +6,12 @@
 //! tudo no NV12. Sem efeito ligado, nada disso roda (custo zero).
 //!
 //! Recorte por IA: MediaPipe Selfie Segmentation (paisagem, 256x144, Apache-2.0) rodando no
-//! `tract` (ONNX em Rust puro) numa thread própria. A máscara chega com até um quadro de
+//! `nn` (leitor próprio do modelo) numa thread própria. A máscara chega com até um quadro de
 //! atraso e é suavizada no tempo, então a câmera nunca espera pela IA.
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::vcam::{H, W};
 
@@ -244,23 +244,9 @@ fn build_luts(c: &Color) -> Luts {
 
 // ---- recorte por IA ---------------------------------------------------------------------------
 
-type Plan = tract_onnx::prelude::SimplePlan<tract_onnx::prelude::TypedFact, Box<dyn tract_onnx::prelude::TypedOp>, tract_onnx::prelude::Graph<tract_onnx::prelude::TypedFact, Box<dyn tract_onnx::prelude::TypedOp>>>;
 
 const MODEL: &[u8] = include_bytes!("../assets/models/selfie_landscape.onnx");
 
-fn load_model() -> Result<Plan, String> {
-    use tract_onnx::prelude::*;
-    let m = tract_onnx::onnx()
-        .model_for_read(&mut std::io::Cursor::new(MODEL))
-        .map_err(|e| format!("{e:?}"))?
-        .with_input_fact(0, f32::fact([1, 3, MH, MW]).into())
-        .map_err(|e| format!("{e:?}"))?
-        .into_optimized()
-        .map_err(|e| format!("{e:?}"))?
-        .into_runnable()
-        .map_err(|e| format!("{e:?}"))?;
-    Ok(m)
-}
 
 #[derive(Default)]
 struct SegShared {
@@ -270,12 +256,12 @@ struct SegShared {
     /// máscara mais recente, 0..255
     mask: Mutex<Vec<u8>>,
     pub ms: AtomicU32,
+    error: Mutex<String>,
     stop: std::sync::atomic::AtomicBool,
 }
 
 pub struct Segmenter {
     sh: Arc<SegShared>,
-    pub error: Option<String>,
     /// miniatura 64x36 do Y do último quadro entregue à IA
     thumb: Vec<u8>,
     last_feed: Option<std::time::Instant>,
@@ -317,21 +303,21 @@ const STILL_MS: u128 = 1000;
 impl Segmenter {
     fn start() -> Segmenter {
         let sh = Arc::new(SegShared::default());
-        *sh.mask.lock().unwrap() = vec![255; MW * MH];
+        // sem resposta da IA, tudo é fundo: quem trocou o fundo não quer o de verdade aparecendo
+        *sh.mask.lock().unwrap() = vec![0; MW * MH];
         let s2 = sh.clone();
-        let (etx, erx) = std::sync::mpsc::channel::<Option<String>>();
         std::thread::Builder::new()
             .name("ia-recorte".into())
             .spawn(move || {
-                let plan = match load_model() {
-                    Ok(p) => {
-                        let _ = etx.send(None);
-                        p
-                    }
-                    Err(e) => {
-                        let _ = etx.send(Some(e));
-                        return;
-                    }
+                let fail = |e: String| {
+                    crate::log(&format!("IA do fundo: {e}"));
+                    // a máscara antiga não vale mais para a imagem de agora
+                    s2.mask.lock().unwrap().fill(0);
+                    *s2.error.lock().unwrap() = e;
+                };
+                let mut net = match crate::nn::Net::load(MODEL) {
+                    Ok(n) => n,
+                    Err(e) => return fail(e),
                 };
                 let mut smooth = vec![1.0f32; MW * MH];
                 // brilho da entrada anterior: diz onde a imagem mexeu
@@ -346,25 +332,16 @@ impl Segmenter {
                         g.take().unwrap()
                     };
                     let t = std::time::Instant::now();
-                    use tract_onnx::prelude::*;
                     let luma: Vec<f32> = (0..MW * MH).map(|k| 0.299 * inp[k] + 0.587 * inp[MW * MH + k] + 0.114 * inp[2 * MW * MH + k]).collect();
-                    let Ok(tensor) = tract_ndarray::Array4::from_shape_vec((1, 3, MH, MW), inp) else { continue };
-                    let out = match plan.run(tvec!(Tensor::from(tensor).into())) {
-                        Ok(o) => o,
-                        Err(e) => {
-                            crate::log(&format!("IA do fundo: {e}"));
-                            continue;
-                        }
+                    let a = match net.run(3, MH, MW, &inp) {
+                        Ok(a) if a.len() == MW * MH => a,
+                        Ok(_) => return fail("a máscara veio de outro tamanho".into()),
+                        Err(e) => return fail(e),
                     };
-                    let Ok(a) = out[0].to_array_view::<f32>() else { continue };
-                    let a = a.as_slice().map(|s| s.to_vec()).unwrap_or_default();
-                    if a.len() != MW * MH {
-                        continue;
-                    }
                     // suaviza no tempo, mais onde a imagem ficou parada (tira o tremido da borda) e
                     // quase nada onde ela mexeu (a máscara acompanha o movimento sem rastro)
                     let k = adaptive_k(&luma, &prev_l);
-                    for ((s, v), k) in smooth.iter_mut().zip(&a).zip(&k) {
+                    for ((s, v), k) in smooth.iter_mut().zip(a).zip(&k) {
                         *s += (v - *s) * k;
                     }
                     prev_l = luma;
@@ -387,8 +364,8 @@ impl Segmenter {
                 }
             })
             .ok();
-        let error = erx.recv().ok().flatten();
-        Segmenter { sh, error, thumb: Vec::new(), last_feed: None }
+        Segmenter { sh, thumb: Vec::new(), last_feed: None }
+
     }
 
     /// Entrega o quadro à IA se valer a pena. Devolve se entregou.
@@ -424,6 +401,10 @@ impl Segmenter {
 
     fn mask(&self) -> Vec<u8> {
         self.sh.mask.lock().unwrap().clone()
+    }
+
+    fn error(&self) -> String {
+        self.sh.error.lock().unwrap().clone()
     }
 
     pub fn ms(&self) -> f32 {
@@ -462,15 +443,72 @@ fn adaptive_k(l: &[f32], prev: &[f32]) -> Vec<f32> {
 
 // ---- estado dos efeitos (vive na thread de vídeo) -----------------------------------------------
 
+/// Buffer de trabalho de um quadro. Volta para uma pilha ao sair de uso, e o próximo quadro pega
+/// de lá: com desfoque e recorte eram uns 25 MB pedidos e devolvidos ao Windows a cada quadro.
+struct Buf(Vec<f32>);
+static BUFS: Mutex<Vec<Vec<f32>>> = Mutex::new(Vec::new());
+
+impl Buf {
+    /// `n` valores com conteúdo qualquer: quem pede escreve todos.
+    fn new(n: usize) -> Buf {
+        let mut g = BUFS.lock().unwrap();
+        let i = g.iter().position(|b| b.len() == n);
+        let v = i.map(|i| g.swap_remove(i));
+        drop(g);
+        Buf(v.unwrap_or_else(|| vec![0.0; n]))
+    }
+}
+
+impl Drop for Buf {
+    fn drop(&mut self) {
+        let mut g = BUFS.lock().unwrap();
+        // muito acima do que um quadro usa: só segura se algo mudar de tamanho
+        if g.len() < 32 {
+            g.push(std::mem::take(&mut self.0));
+        }
+    }
+}
+
+impl std::ops::Deref for Buf {
+    type Target = [f32];
+    fn deref(&self) -> &[f32] {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for Buf {
+    fn deref_mut(&mut self) -> &mut [f32] {
+        &mut self.0
+    }
+}
+
+/// Arquivo escolhido pelo usuário (imagem de fundo, LUT), lido em outra thread: uma foto grande
+/// leva centenas de milissegundos, e o vídeo não pode esperar por ela.
+struct Lazy<T> {
+    path: String,
+    slot: Arc<OnceLock<T>>,
+}
+
+impl<T: Send + Sync + 'static> Lazy<T> {
+    /// O conteúdo de `path`, se já chegou. Outro caminho recomeça a leitura.
+    fn get<'a>(me: &'a mut Option<Lazy<T>>, path: &str, load: fn(&str) -> T) -> Option<&'a T> {
+        if me.as_ref().map(|l| l.path != path).unwrap_or(true) {
+            let slot = Arc::new(OnceLock::new());
+            let (s, p) = (slot.clone(), path.to_string());
+            let _ = std::thread::Builder::new().name("arquivo".into()).spawn(move || s.set(load(&p)));
+            *me = Some(Lazy { path: path.to_string(), slot });
+        }
+        me.as_ref().and_then(|l| l.slot.get())
+    }
+}
+
 pub struct Fx {
     luts: Option<Luts>,
     scratch: Vec<u8>,
     seg: Option<Segmenter>,
-    bg_img: Option<(String, Vec<u8>)>,
+    bg_img: Option<Lazy<Option<Vec<u8>>>>,
     small: Vec<u8>,
     auto: crate::look::AutoLight,
-    /// LUT carregada: (caminho, tabela ou erro)
-    cube: Option<(String, Result<crate::look::Cube, String>)>,
+    cube: Option<Lazy<Option<crate::look::Cube>>>,
     pub stats: Arc<FxStats>,
 }
 
@@ -488,12 +526,18 @@ impl Fx {
         Fx { luts: None, scratch: Vec::new(), seg: None, bg_img: None, small: Vec::new(), auto: Default::default(), cube: None, stats }
     }
 
+    /// Vídeo parado: solta tudo (IA, imagens, tabelas). Volta sozinho no próximo quadro.
+    pub fn release(&mut self) {
+        *self = Fx::new(self.stats.clone());
+        BUFS.lock().unwrap().clear();
+    }
+
     /// Aplica os efeitos no NV12 (in-place).
     /// Devolve false se não havia nada a fazer.
     pub fn apply(&mut self, cfg: &FxConfig, nv12: &mut [u8]) -> bool {
         if !cfg.active() {
-            // sem efeito: solta a IA (memória e thread) até alguém ligar de novo
-            self.seg = None;
+            // sem efeito: solta tudo (memória e thread da IA) até alguém ligar de novo
+            self.release();
             return false;
         }
         let t = std::time::Instant::now();
@@ -523,14 +567,8 @@ impl Fx {
             }
         }
         if !cfg.lut.is_empty() {
-            if self.cube.as_ref().map(|c| c.0 != cfg.lut).unwrap_or(true) {
-                let r = crate::look::load_cube(&cfg.lut);
-                if let Err(e) = &r {
-                    crate::log(&format!("LUT .cube não carregou: {e}"));
-                }
-                self.cube = Some((cfg.lut.clone(), r));
-            }
-            if let Some((_, Ok(cube))) = &self.cube {
+            let load = |p: &str| crate::look::load_cube(p).map_err(|e| crate::log(&format!("LUT .cube não carregou: {e}"))).ok();
+            if let Some(Some(cube)) = Lazy::get(&mut self.cube, &cfg.lut, load) {
                 cube.apply(nv12, cfg.lut_strength);
             }
         } else {
@@ -538,11 +576,20 @@ impl Fx {
         }
         if c.sharpness > 0.01 {
             self.sharpen(nv12, c.sharpness);
+        } else {
+            self.scratch = Vec::new();
+        }
+        if cfg.bg != Bg::Blur {
+            self.small = Vec::new();
+        }
+        if cfg.bg != Bg::Image {
+            self.bg_img = None;
         }
         if cfg.bg != Bg::None {
             self.background(cfg, nv12);
         } else {
             self.seg = None;
+            BUFS.lock().unwrap().clear();
         }
         self.stats.us.store(t.elapsed().as_micros() as u32, Ordering::Relaxed);
         true
@@ -572,16 +619,10 @@ impl Fx {
         // máscara: 0 = fundo, 255 = pessoa, em 256x144 (IA) ou calculada por pixel (chroma)
         let mask: Option<Vec<u8>> = match cfg.cutout {
             Cutout::Ai => {
-                if self.seg.is_none() {
-                    let s = Segmenter::start();
-                    *self.stats.error.lock().unwrap() = s.error.clone().unwrap_or_default();
-                    self.seg = Some(s);
-                }
-                let s = self.seg.as_mut().unwrap();
-                if s.error.is_some() {
-                    return;
-                }
+                let s = self.seg.get_or_insert_with(Segmenter::start);
                 s.feed(nv12);
+                // com erro, a máscara fica toda "fundo" e a janela mostra o motivo
+                *self.stats.error.lock().unwrap() = s.error();
                 self.stats.ai_us.store((s.ms() * 1000.0) as u32, Ordering::Relaxed);
                 Some(s.mask())
             }
@@ -616,17 +657,9 @@ impl Fx {
                 self.blur_small(nv12, cfg.blur, alpha.as_deref());
                 BgSrc::Small
             }
-            Bg::Image => {
-                if self.bg_img.as_ref().map(|b| b.0 != cfg.bg_image).unwrap_or(true) {
-                    self.bg_img = Some((cfg.bg_image.clone(), load_bg(&cfg.bg_image).unwrap_or_default()));
-                }
-                if self.bg_img.as_ref().map(|b| b.1.is_empty()).unwrap_or(true) {
-                    let (y, u, v) = rgb_to_yuv(cfg.bg_color[0], cfg.bg_color[1], cfg.bg_color[2]);
-                    BgSrc::Flat(y, u, v)
-                } else {
-                    BgSrc::Image
-                }
-            }
+            Bg::Image if matches!(Lazy::get(&mut self.bg_img, &cfg.bg_image, load_bg), Some(Some(_))) => BgSrc::Image,
+            // a cor também cobre a imagem que ainda está carregando ou não abriu
+
             _ => {
                 let (y, u, v) = rgb_to_yuv(cfg.bg_color[0], cfg.bg_color[1], cfg.bg_color[2]);
                 BgSrc::Flat(y, u, v)
@@ -636,7 +669,7 @@ impl Fx {
         let _ = ky;
         let tol = 20.0 + cfg.key_tolerance * 90.0;
         let soft = 4.0 + cfg.key_softness * 50.0;
-        let img = self.bg_img.as_ref().map(|b| b.1.as_slice()).unwrap_or(&[]);
+        let img = self.bg_img.as_ref().and_then(|b| b.slot.get()?.as_deref()).unwrap_or(&[]);
         let small = self.small.as_slice();
         let (yp, uvp) = nv12.split_at_mut(W * H);
         let sw = W / 4;
@@ -698,7 +731,7 @@ impl Fx {
         let (sw, sh) = (W / 4, H / 4);
         let (yp, uv) = nv12.split_at(W * H);
         let n = sw * sh;
-        let mut planes = vec![0f32; n * 4];
+        let mut planes = Buf::new(n * 4);
         {
             let (py, rest) = planes.split_at_mut(n);
             let (pu, rest) = rest.split_at_mut(n);
@@ -733,25 +766,25 @@ impl Fx {
                 });
         }
         let r = (2.0 + strength.clamp(0.0, 1.0) * 14.0) as usize;
-        let blurred: Vec<Vec<f32>> = planes
+        let blurred: Vec<Buf> = planes
             .par_chunks(n)
             .map(|p| {
                 // 3 passadas de caixa = quase gaussiano
-                let mut b = p.to_vec();
+                let mut b = Buf::new(n);
+                b.copy_from_slice(p);
                 for _ in 0..3 {
                     b = box_blur(b, sw, sh, r);
                 }
                 b
             })
             .collect();
-        let mut s = vec![0u8; n * 3];
-        s.par_chunks_mut(3).enumerate().for_each(|(i, px)| {
+        self.small.resize(n * 3, 0);
+        self.small.par_chunks_mut(3).enumerate().for_each(|(i, px)| {
             let w = blurred[3][i].max(1e-4);
             px[0] = (blurred[0][i] / w).clamp(0.0, 255.0) as u8;
             px[1] = (blurred[1][i] / w).clamp(0.0, 255.0) as u8;
             px[2] = (blurred[2][i] / w).clamp(0.0, 255.0) as u8;
         });
-        self.small = s;
     }
 }
 
@@ -760,14 +793,12 @@ impl Fx {
 /// em 480x270 (um quarto do trabalho) e lido de volta em meia resolução.
 fn light_wrap(alpha: &[u8]) -> Vec<u8> {
     let (qw, qh) = (HW / 2, HH / 2);
-    let inv: Vec<f32> = (0..qw * qh)
-        .into_par_iter()
-        .map(|i| {
-            let (x, y) = (i % qw * 2, i / qw * 2);
-            let s = alpha[y * HW + x] as u32 + alpha[y * HW + x + 1] as u32 + alpha[(y + 1) * HW + x] as u32 + alpha[(y + 1) * HW + x + 1] as u32;
-            1.0 - s as f32 / (4.0 * 255.0)
-        })
-        .collect();
+    let mut inv = Buf::new(qw * qh);
+    inv.par_iter_mut().enumerate().for_each(|(i, o)| {
+        let (x, y) = (i % qw * 2, i / qw * 2);
+        let s = alpha[y * HW + x] as u32 + alpha[y * HW + x + 1] as u32 + alpha[(y + 1) * HW + x] as u32 + alpha[(y + 1) * HW + x + 1] as u32;
+        *o = 1.0 - s as f32 / (4.0 * 255.0);
+    });
     let b = box_blur(inv, qw, qh, 2);
     alpha
         .par_iter()
@@ -787,8 +818,8 @@ const HW: usize = W / 2;
 const HH: usize = H / 2;
 
 /// Máscara 256x144 (0..255) -> probabilidade 0..1 em meia resolução, bilinear.
-fn upscale_mask(m: &[u8]) -> Vec<f32> {
-    let mut out = vec![0f32; HW * HH];
+fn upscale_mask(m: &[u8]) -> Buf {
+    let mut out = Buf::new(HW * HH);
     out.par_chunks_mut(HW).enumerate().for_each(|(j, row)| {
         let fy = (j as f32 + 0.5) * MH as f32 / HH as f32 - 0.5;
         let y0 = fy.floor().clamp(0.0, (MH - 1) as f32) as usize;
@@ -809,8 +840,8 @@ fn upscale_mask(m: &[u8]) -> Vec<f32> {
 }
 
 /// Luminância em meia resolução, 0..1 (guia do filtro).
-fn half_luma(nv12: &[u8]) -> Vec<f32> {
-    let mut out = vec![0f32; HW * HH];
+fn half_luma(nv12: &[u8]) -> Buf {
+    let mut out = Buf::new(HW * HH);
     out.par_chunks_mut(HW).enumerate().for_each(|(j, row)| {
         let (a, b) = (&nv12[(2 * j) * W..(2 * j + 1) * W], &nv12[(2 * j + 1) * W..(2 * j + 2) * W]);
         for (x, o) in row.iter_mut().enumerate() {
@@ -822,10 +853,10 @@ fn half_luma(nv12: &[u8]) -> Vec<f32> {
 
 /// Filtro guiado (He, Sun, Tang 2010) na versão rápida (He & Sun 2015): os coeficientes saem em metade da resolução (r já em
 /// pixels pequenos) e são aplicados na imagem cheia. ~4x mais barato, quase a mesma borda.
-fn fast_guided_filter(i: &[f32], p: &[f32], w: usize, h: usize, r: usize, eps: f32) -> Vec<f32> {
+fn fast_guided_filter(i: &[f32], p: &[f32], w: usize, h: usize, r: usize, eps: f32) -> Buf {
     let (sw, sh) = (w / 2, h / 2);
-    let down = |src: &[f32]| -> Vec<f32> {
-        let mut o = vec![0f32; sw * sh];
+    let down = |src: &[f32]| -> Buf {
+        let mut o = Buf::new(sw * sh);
         o.par_chunks_mut(sw).enumerate().for_each(|(y, row)| {
             for (x, v) in row.iter_mut().enumerate() {
                 let k = 2 * y * w + 2 * x;
@@ -835,21 +866,23 @@ fn fast_guided_filter(i: &[f32], p: &[f32], w: usize, h: usize, r: usize, eps: f
         o
     };
     let (is, ps) = (down(i), down(p));
-    let ii: Vec<f32> = is.par_iter().map(|v| v * v).collect();
-    let ip: Vec<f32> = is.par_iter().zip(&ps).map(|(a, b)| a * b).collect();
-    let mut m: Vec<Vec<f32>> = vec![is, ps, ii, ip].into_par_iter().map(|b| box_blur(b, sw, sh, r)).collect();
+    let (mut ii, mut ip) = (Buf::new(sw * sh), Buf::new(sw * sh));
+    for (((ii, ip), a), b) in ii.iter_mut().zip(ip.iter_mut()).zip(is.iter()).zip(ps.iter()) {
+        *ii = a * a;
+        *ip = a * b;
+    }
+    let mut m: Vec<Buf> = vec![is, ps, ii, ip].into_par_iter().map(|b| box_blur(b, sw, sh, r)).collect();
     let (mean_ip, mean_ii, mean_p, mean_i) = (m.pop().unwrap(), m.pop().unwrap(), m.pop().unwrap(), m.pop().unwrap());
-    let mut a = vec![0f32; sw * sh];
-    let mut b = vec![0f32; sw * sh];
+    let (mut a, mut b) = (Buf::new(sw * sh), Buf::new(sw * sh));
     a.par_iter_mut().zip(b.par_iter_mut()).enumerate().for_each(|(k, (a, b))| {
         let var = mean_ii[k] - mean_i[k] * mean_i[k];
         let cov = mean_ip[k] - mean_i[k] * mean_p[k];
         *a = cov / (var + eps);
         *b = mean_p[k] - *a * mean_i[k];
     });
-    let mut ab: Vec<Vec<f32>> = vec![a, b].into_par_iter().map(|x| box_blur(x, sw, sh, r)).collect();
+    let mut ab: Vec<Buf> = vec![a, b].into_par_iter().map(|x| box_blur(x, sw, sh, r)).collect();
     let (mb, ma) = (ab.pop().unwrap(), ab.pop().unwrap());
-    let mut q = vec![0f32; w * h];
+    let mut q = Buf::new(w * h);
     q.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
         let fy = ((y as f32 + 0.5) * 0.5 - 0.5).clamp(0.0, (sh - 1) as f32);
         let (y0, wy) = (fy.floor() as usize, fy.fract());
@@ -870,7 +903,7 @@ fn fast_guided_filter(i: &[f32], p: &[f32], w: usize, h: usize, r: usize, eps: f
 }
 
 /// Média em caixa (2r+1)x(2r+1), bordas pela média do que existe. Linhas em paralelo; colunas via transposição.
-fn box_blur(b: Vec<f32>, w: usize, h: usize, r: usize) -> Vec<f32> {
+fn box_blur(b: Buf, w: usize, h: usize, r: usize) -> Buf {
     let mut b = b;
     box_rows(&mut b, w, r);
     let mut t = transpose(&b, w, h);
@@ -879,8 +912,8 @@ fn box_blur(b: Vec<f32>, w: usize, h: usize, r: usize) -> Vec<f32> {
 }
 
 fn box_rows(b: &mut [f32], w: usize, r: usize) {
-    b.par_chunks_mut(w).for_each(|row| {
-        let mut pre = Vec::with_capacity(w + 1);
+    b.par_chunks_mut(w).for_each_init(Vec::new, |pre, row| {
+        pre.clear();
         pre.push(0f32);
         let mut acc = 0f32;
         for v in row.iter() {
@@ -894,8 +927,8 @@ fn box_rows(b: &mut [f32], w: usize, r: usize) {
     });
 }
 
-fn transpose(src: &[f32], w: usize, h: usize) -> Vec<f32> {
-    let mut out = vec![0f32; w * h];
+fn transpose(src: &[f32], w: usize, h: usize) -> Buf {
+    let mut out = Buf::new(w * h);
     out.par_chunks_mut(h).enumerate().for_each(|(x, col)| {
         for (y, o) in col.iter_mut().enumerate() {
             *o = src[y * w + x];
@@ -1009,10 +1042,63 @@ mod tests {
         assert_eq!(w[row + HW / 2 + 20], 0, "o miolo da pessoa mudou");
     }
 
+    /// Fundo trocado e a IA ainda sem resposta: a câmera não pode mostrar o quarto de verdade.
+    #[test]
+    fn real_background_never_shows_before_the_ai() {
+        let mut fx = Fx::new(Default::default());
+        let cfg = FxConfig { bg: Bg::Color, bg_color: [200, 30, 30], ..Default::default() };
+        let (y, ..) = rgb_to_yuv(200, 30, 30);
+        let mut f = test_frame(0);
+        fx.apply(&cfg, &mut f);
+        let raw = f[..W * H].iter().filter(|p| **p != y).count();
+        assert_eq!(raw, 0, "pontos do fundo real no primeiro quadro");
+    }
+
+    /// Efeito desligado não fica na memória: imagem de fundo, desfoque e nitidez são uns 5 MB.
+    #[test]
+    fn unused_effects_leave_the_memory() {
+        let mut fx = Fx::new(Default::default());
+        let mut f = test_frame(0);
+        let base = FxConfig { cutout: Cutout::Chroma, preset: Preset::Enhance, ..Default::default() };
+        fx.apply(&FxConfig { bg: Bg::Blur, ..base.clone() }, &mut f);
+        fx.apply(&FxConfig { bg: Bg::Image, ..base.clone() }, &mut f);
+        assert!(fx.bg_img.is_some() && fx.scratch.capacity() > 0);
+        assert_eq!(fx.small.capacity(), 0, "desfoque trocado por imagem");
+        fx.apply(&FxConfig { preset: Preset::Warm, ..Default::default() }, &mut f);
+        assert!(fx.bg_img.is_none(), "imagem de fundo");
+        fx.apply(&FxConfig::default(), &mut f);
+        assert_eq!(fx.scratch.capacity(), 0, "nitidez");
+    }
+
+    /// Imagem de fundo grande: carrega ao lado, sem segurar o vídeo.
+    #[test]
+    fn loading_the_background_image_does_not_hold_the_video() {
+        let p = std::env::temp_dir().join(format!("lumicam-fundo-{}.png", std::process::id()));
+        image::RgbImage::from_fn(5000, 3400, |x, y| image::Rgb([(x * y % 251) as u8, 90, 200])).save(&p).unwrap();
+        let mut fx = Fx::new(Default::default());
+        let mut cfg = FxConfig { bg: Bg::Image, cutout: Cutout::Chroma, key_color: [128, 128, 128], ..Default::default() };
+        let frame = vec![128u8; W * H * 3 / 2];
+        let mut step = |cfg: &FxConfig| {
+            let mut f = frame.clone();
+            let t = std::time::Instant::now();
+            fx.apply(cfg, &mut f);
+            (t.elapsed().as_millis(), f)
+        };
+        let (usual, flat) = (0..5).map(|_| step(&cfg)).min_by_key(|r| r.0).unwrap();
+        cfg.bg_image = p.to_string_lossy().into();
+        let (first, _) = step(&cfg);
+        let t = std::time::Instant::now();
+        while step(&cfg).1 == flat {
+            assert!(t.elapsed().as_secs() < 20, "a imagem de fundo não apareceu");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_file(&p);
+        assert!(first < usual + 60, "segurou o vídeo por {first} ms (normal: {usual} ms)");
+    }
+
     #[test]
     fn model_loads_and_runs() {
         let mut s = Segmenter::start();
-        assert!(s.error.is_none(), "{:?}", s.error);
         let nv12 = vec![128u8; W * H * 3 / 2];
         s.feed(&nv12);
         for _ in 0..100 {
@@ -1021,7 +1107,7 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        assert!(s.ms() > 0.0, "a IA não rodou");
+        assert!(s.ms() > 0.0, "a IA não rodou: {}", s.error());
         eprintln!("IA: {:.1} ms por quadro", s.ms());
     }
 

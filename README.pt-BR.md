@@ -36,7 +36,7 @@ Ele faz uma coisa só e tenta fazer muito bem:
 - **Poupa a bateria do celular.** A câmera alimenta direto o codificador H.264 de hardware, sem passar pela CPU.
   O som do PC chega em PCM puro, então o celular não decodifica nada.
 - **Privado de fábrica.** Pareado com um código de 6 dígitos, cifrado de ponta a ponta, nada sai da sua rede local.
-- **Um arquivo só.** Um `Lumicam.exe` portátil (~28 MB) com a câmera virtual e o modelo de IA dentro. Sem instalador, sem runtime, sem conta.
+- **Um arquivo só.** Um `Lumicam.exe` portátil (~10 MB) com a câmera virtual e o modelo de IA dentro. Sem instalador, sem runtime, sem conta.
 
 ## Baixar
 
@@ -87,7 +87,7 @@ Linha de comando para atalhos e scripts: `Lumicam.exe --cmd mostrar|esconder|par
   próprio celular e estabilização. Rodam no chip da câmera do celular, então o PC não gasta nada com eles.
 
 **Efeitos (no PC)**
-- **Fundo por IA:** desfoque, imagem ou cor, recortado pelo MediaPipe Selfie Segmentation rodando na CPU (~23 ms por rodada numa thread própria).
+- **Fundo por IA:** desfoque, imagem ou cor, recortado pelo MediaPipe Selfie Segmentation rodando na CPU (~2 ms por rodada numa thread própria).
   Ela só roda de novo quando a imagem mexe (até 20 vezes por segundo) e uma vez por segundo quando você fica parado.
   A máscara é mais suavizada onde a imagem está parada e acompanha rápido onde mexeu; na **Alta**, o light wrap deixa a
   luz do fundo vazar alguns pixels sobre a sua borda, e o recorte para de parecer colado.
@@ -147,7 +147,7 @@ Se você quer tudo isso num app só, use ele. O Lumicam é mais estreito de prop
 | Notificações, SMS, chamadas, arquivos, espelhamento, microfone | Não | Sim |
 | PC com Linux | Não | Sim |
 | Versão do Android | 11+ (ARM 64 bits) | 8.0+ |
-| Download do PC | Um `.exe` portátil, ~28 MB | Instalador |
+| Download do PC | Um `.exe` portátil, ~10 MB | Instalador |
 | Licença | MIT | GPL-3.0 (apps) / MPL-2.0 (núcleo) |
 | Conta ou nuvem | Nenhuma | Nenhuma |
 

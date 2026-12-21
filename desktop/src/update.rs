@@ -267,10 +267,19 @@ fn download(url: &str, to: &Path) -> Result<(), String> {
     }
 }
 
-/// Baixa e confere o .exe novo. Devolve o caminho do arquivo conferido.
-fn fetch_verified(r: &Release) -> Result<PathBuf, String> {
+fn download_dir() -> PathBuf {
     let base = std::env::var("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|_| std::env::temp_dir());
-    let dir = base.join("Lumicam").join("update");
+    base.join("Lumicam").join("update")
+}
+
+/// Apaga o que sobrou da última atualização (o .exe baixado, uns 15 a 30 MB).
+pub fn clean_downloads() {
+    let _ = std::fs::remove_dir_all(download_dir());
+}
+
+/// Baixa e confere o .exe novo. Devolve o caminho do arquivo conferido e o SHA-256 dele.
+fn fetch_verified(r: &Release) -> Result<(PathBuf, String), String> {
+    let dir = download_dir();
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let (exe, sums) = (dir.join("Lumicam.exe"), dir.join("SHA256SUMS.txt"));
@@ -287,26 +296,41 @@ fn fetch_verified(r: &Release) -> Result<PathBuf, String> {
         return Err("o arquivo baixado não parece um programa do Windows".into());
     }
     crate::log(&format!("atualização: {} baixada, SHA-256 confere ({got})", r.version));
-    Ok(exe)
+    Ok((exe, got))
 }
 
-fn old_path(target: &Path) -> PathBuf {
+fn beside(target: &Path, ext: &str) -> PathBuf {
     let mut s = target.as_os_str().to_owned();
-    s.push(".old");
+    s.push(ext);
     PathBuf::from(s)
+}
+fn old_path(target: &Path) -> PathBuf {
+    beside(target, ".old")
 }
 
 /// Troca `target` (pode estar rodando) por `new`. Se algo falhar no meio, desfaz.
-pub fn replace_exe(new: &Path, target: &Path) -> Result<(), String> {
-    let old = old_path(target);
-    let _ = std::fs::remove_file(&old);
-    std::fs::rename(target, &old).map_err(|e| format!("renomear {}: {e}", target.display()))?;
-    if let Err(e) = std::fs::copy(new, target) {
-        let _ = std::fs::remove_file(target);
-        let _ = std::fs::rename(&old, target);
-        return Err(format!("gravar {}: {e}", target.display()));
+///
+/// O arquivo baixado fica numa pasta em que qualquer programa do usuário escreve, e entre a
+/// conferência e o OK do administrador ele podia ser trocado. Por isso ele é copiado para a pasta
+/// do programa (protegida) e conferido de novo ali, antes de valer.
+pub fn replace_exe(new: &Path, target: &Path, sha: &str) -> Result<(), String> {
+    let (old, ready) = (old_path(target), beside(target, ".new"));
+    let res = (|| {
+        std::fs::copy(new, &ready).map_err(|e| format!("gravar {}: {e}", ready.display()))?;
+        if !sha256_file(&ready)?.eq_ignore_ascii_case(sha) {
+            return Err("o arquivo baixado não confere".to_string());
+        }
+        let _ = std::fs::remove_file(&old);
+        std::fs::rename(target, &old).map_err(|e| format!("renomear {}: {e}", target.display()))?;
+        std::fs::rename(&ready, target).map_err(|e| {
+            let _ = std::fs::rename(&old, target);
+            format!("gravar {}: {e}", target.display())
+        })
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&ready);
     }
-    Ok(())
+    res
 }
 
 fn dir_writable(dir: &Path) -> bool {
@@ -316,11 +340,11 @@ fn dir_writable(dir: &Path) -> bool {
     ok
 }
 
-/// Roda na cópia elevada (`--apply-update <novo.exe>`): troca o próprio .exe, reinstala a
+/// Roda na cópia elevada (`--apply-update <novo.exe> <sha256>`): troca o próprio .exe, reinstala a
 /// câmera do Windows se a versão nova trouxer outra DLL e agenda a limpeza do `.old`.
-pub fn apply_elevated(new: &Path) -> Result<(), String> {
+pub fn apply_elevated(new: &Path, sha: &str) -> Result<(), String> {
     let target = std::env::current_exe().map_err(|e| e.to_string())?;
-    replace_exe(new, &target)?;
+    replace_exe(new, &target, sha)?;
     // câmera instalada antes: a versão nova registra a DLL dela (o nome muda com o conteúdo)
     if crate::vcam::any_installed() {
         let _ = Command::new(&target).arg("--install-camera").creation_flags(crate::vcam::CREATE_NO_WINDOW).status();
@@ -344,13 +368,13 @@ pub fn install(sh: &Arc<Shared>) {
     let sh = sh.clone();
     std::thread::spawn(move || {
         let res = (|| -> Result<(), String> {
-            let new = fetch_verified(&r)?;
+            let (new, sha) = fetch_verified(&r)?;
             let target = std::env::current_exe().map_err(|e| e.to_string())?;
             let dir = target.parent().ok_or("pasta do programa")?;
             if dir_writable(dir) {
-                replace_exe(&new, &target)?;
+                replace_exe(&new, &target, &sha)?;
             } else {
-                crate::vcam::run_elevated(&format!("--apply-update \"{}\"", new.display())).map_err(|e| if e.contains("administrador") { "upd.err_admin".to_string() } else { e })?;
+                crate::vcam::run_elevated(&format!("--apply-update \"{}\" {sha}", new.display())).map_err(|e| if e == crate::i18n::t("vc.no_admin") { "upd.err_admin".to_string() } else { e })?;
             }
             crate::log(&format!("atualização: trocado para {}, reabrindo", r.version));
             let mut c = Command::new(&target);
@@ -412,6 +436,27 @@ pub fn after_update(old_pid: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Alguém trocou o arquivo depois da conferência: não entra, e o programa atual fica intacto.
+    #[test]
+    fn swapped_download_is_not_installed() {
+        let d = std::env::temp_dir().join(format!("lumicam-troca-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let (new, exe) = (d.join("baixado.exe"), d.join("Lumicam.exe"));
+        std::fs::write(&exe, b"atual").unwrap();
+        std::fs::write(&new, b"conferido").unwrap();
+        let sha = sha256_file(&new).unwrap();
+        std::fs::write(&new, b"trocado").unwrap();
+        assert!(replace_exe(&new, &exe, &sha).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"atual");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2, "sobrou arquivo");
+        // o conferido entra, e o antigo fica ao lado até a versão nova abrir
+        std::fs::write(&new, b"conferido").unwrap();
+        replace_exe(&new, &exe, &sha).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"conferido");
+        assert_eq!(std::fs::read(old_path(&exe)).unwrap(), b"atual");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn versions() {

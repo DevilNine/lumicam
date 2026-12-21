@@ -13,7 +13,7 @@ use std::collections::{HashSet, VecDeque};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Conectado e com outro celular pareado: de quanto em quanto tempo ver se ele abriu o app.
@@ -105,12 +105,15 @@ pub struct Shared {
     pub frames: AtomicU64,
     pub bytes: AtomicU64,
     pub need_key: AtomicBool,
+    /// há decodificador e efeitos na memória (sem vídeo por uns segundos, são soltos)
+    pub video_open: AtomicBool,
     pub src_size: AtomicU64,
     ui_seen_ms: AtomicU64,
     /// A janela está visível? Escondida na bandeja, ela não desenha nem pede prévia.
     pub ui_visible: AtomicBool,
     pub preview: Mutex<(u64, Vec<u8>)>,
-    pub ctx: OnceLock<eframe::egui::Context>,
+    /// a janela aberta agora (na bandeja não existe janela)
+    pub ctx: Mutex<Option<eframe::egui::Context>>,
     pub host: Mutex<Host>,
     pub quitting: AtomicBool,
     pub audio: Arc<AudioMeter>,
@@ -133,11 +136,12 @@ impl Shared {
             frames: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             need_key: AtomicBool::new(false),
+            video_open: AtomicBool::new(false),
             src_size: AtomicU64::new(0),
             ui_seen_ms: AtomicU64::new(0),
             ui_visible: AtomicBool::new(true),
             preview: Mutex::new((0, Vec::new())),
-            ctx: OnceLock::new(),
+            ctx: Mutex::new(None),
             host: Mutex::new(Host::new()),
             quitting: AtomicBool::new(false),
             audio: Arc::new(AudioMeter::default()),
@@ -156,9 +160,13 @@ impl Shared {
         if !self.ui_visible.load(Ordering::Relaxed) {
             return;
         }
-        if let Some(c) = self.ctx.get() {
+        if let Some(c) = self.window() {
             c.request_repaint();
         }
+    }
+
+    pub fn window(&self) -> Option<eframe::egui::Context> {
+        self.ctx.lock().unwrap().clone()
     }
 
     pub fn set(&self, f: impl FnOnce(&mut Status)) {
@@ -174,12 +182,11 @@ impl Shared {
         self.t0.elapsed().as_millis() as u64
     }
 
-    /// Mostra ou esconde a janela, lembrando o estado (escondida = custo zero de desenho).
-    /// Esconder só marca o estado: a própria janela se esconde no fim de um quadro sem
-    /// redesenho pendente (ver `ui::App::update`). Mostrar é feito por `ui::show_window`.
+    /// Marca se a janela deve estar aberta. Esconder: ela mesma se fecha no próximo quadro (ver
+    /// `ui::App::update`). Mostrar é feito por `ui::show_window`.
     pub fn set_visible(&self, on: bool) {
         self.ui_visible.store(on, Ordering::Relaxed);
-        if let Some(c) = self.ctx.get() {
+        if let Some(c) = self.window() {
             c.request_repaint();
         }
     }
@@ -210,6 +217,7 @@ impl Shared {
         f(&mut c);
         self.rotation.store(c.rotation, Ordering::Relaxed);
         self.mirror.store(c.mirror, Ordering::Relaxed);
+        crate::telemetry::config_changed(&c);
         c.save();
     }
 }
@@ -234,7 +242,7 @@ pub fn live_cfg(c: &AppConfig) -> LiveCfg {
 pub fn spawn(sh: Arc<Shared>, rx: Receiver<Cmd>, vtx: SyncSender<VIn>) {
     std::thread::Builder::new()
         .name("conexao".into())
-        .spawn(move || Worker { sh, rx, vtx, pair_tx: None, quit: false, chosen: None, rejected: HashSet::new(), asking: Asking::default(), asked: false, declined: HashSet::new() }.run())
+        .spawn(move || Worker { sh, rx, vtx, pair_tx: None, pair_seq: Default::default(), quit: false, chosen: None, rejected: HashSet::new(), asking: Asking::default(), asked: false, declined: HashSet::new() }.run())
         .expect("thread de conexão");
 }
 
@@ -252,6 +260,8 @@ struct Worker {
     rx: Receiver<Cmd>,
     vtx: SyncSender<VIn>,
     pair_tx: Option<Sender<String>>,
+    /// número do pareamento atual: um cancelado (ou trocado por outro) não mexe mais na tela
+    pair_seq: Arc<AtomicU64>,
     quit: bool,
     /// celular escolhido pelo usuário: vale até a conexão cair
     chosen: Option<String>,
@@ -437,6 +447,7 @@ impl Worker {
             }
             Cmd::PairCancel => {
                 self.pair_tx = None;
+                self.pair_seq.fetch_add(1, Ordering::SeqCst);
                 self.sh.set(|s| s.pair = PairState::Idle);
                 None
             }
@@ -506,31 +517,40 @@ impl Worker {
             let c = sh.cfg.lock().unwrap();
             (c.pc_id.clone(), c.pc_name.clone())
         };
+        let mine = self.pair_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let current = self.pair_seq.clone();
         std::thread::spawn(move || {
-            sh.set(|s| s.pair = PairState::Connecting(f.ann.name.clone()));
+            let show = |p: PairState| {
+                sh.set(|s| {
+                    if current.load(Ordering::SeqCst) == mine {
+                        s.pair = p;
+                    }
+                })
+            };
+            show(PairState::Connecting(f.ann.name.clone()));
             let addr = SocketAddr::from((f.ip, f.ann.port));
             let p = match net::pair_begin(addr, &pc_id, &pc_name) {
                 Ok(p) => p,
                 Err(e) => {
-                    sh.set(|s| s.pair = PairState::Failed(e));
+                    show(PairState::Failed(e));
                     return;
                 }
             };
             let (dev_id, name) = (p.device_id.clone(), p.name.clone());
-            sh.set(|s| s.pair = PairState::WaitingCode(name.clone()));
+            show(PairState::WaitingCode(name.clone()));
             let code = match rx.recv_timeout(Duration::from_secs(175)) {
                 Ok(c) => c,
                 Err(RecvTimeoutError::Timeout) => {
-                    sh.set(|s| s.pair = PairState::Failed(t("pair.timeout").into()));
+                    show(PairState::Failed(t("pair.timeout").into()));
                     return;
                 }
                 Err(_) => return, // cancelado
             };
-            sh.set(|s| s.pair = PairState::Checking);
+            show(PairState::Checking);
             match net::pair_finish(p, &code, &pc_id) {
                 Ok(key) => {
                     let Some(prot) = crate::config::protect(&key) else {
-                        sh.set(|s| s.pair = PairState::Failed(t("pair.key_store").into()));
+                        show(PairState::Failed(t("pair.key_store").into()));
                         return;
                     };
                     sh.update_cfg(|c| {
@@ -539,11 +559,11 @@ impl Worker {
                         c.enabled = true;
                     });
                     log(&format!("pareado com {name}"));
-                    sh.set(|s| s.pair = PairState::Done(name));
+                    show(PairState::Done(name));
                     // quem acabou de parear quer usar este
                     sh.send(Cmd::Choose(dev_id));
                 }
-                Err(e) => sh.set(|s| s.pair = PairState::Failed(e)),
+                Err(e) => show(PairState::Failed(e)),
             }
         });
     }
@@ -571,7 +591,7 @@ impl Worker {
             s.retry_at = None;
         });
         // escondida na bandeja, ninguém veria a pergunta: a janela aparece uma vez
-        if !self.asked && self.sh.ctx.get().is_some() {
+        if !self.asked {
             self.asked = true;
             if !self.sh.ui_visible.load(Ordering::Relaxed) {
                 crate::ui::show_window(&self.sh);
@@ -778,7 +798,7 @@ impl Worker {
                 CamInfo { id: "1".into(), facing: "front".into(), ..Default::default() },
             ];
         });
-        let serial = match adb::find_device(&cfg.adb_ip) {
+        let serial = match adb::find_device(&cfg.adb_ip, false) {
             Ok(s) => s,
             Err(e) => return Out::Retry(e),
         };
@@ -1002,7 +1022,7 @@ impl Worker {
 
 #[cfg(test)]
 #[path = "../../proto/examples/fake_phone.rs"]
-mod fake_phone;
+pub(crate) mod fake_phone;
 
 /// O laço de conexão de verdade contra celulares simulados (só dentro deste PC, 127.0.0.x).
 #[cfg(test)]
@@ -1143,6 +1163,33 @@ mod tests {
         sh.send(Cmd::Choose("a".into()));
         live(&sh, "b");
         assert_eq!(a.0.total.load(Ordering::SeqCst), 0);
+        sh.send(Cmd::Quit);
+    }
+
+    /// Cancelar antes de o celular responder: a resposta atrasada não reabre o pedido de código.
+    #[test]
+    fn cancelled_pairing_does_not_come_back() {
+        use lumicam_proto::{pair, read_json, write_json, Hs};
+        let l = std::net::TcpListener::bind("127.0.0.81:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let slow = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let _: Hs = read_json(&mut s).unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+            let side = pair::Side::phone("123456", "pc", "z");
+            write_json(&mut s, &Hs::PairStart { device_id: "z".into(), name: "cel z".into(), spake: hex::encode(&side.msg) }).unwrap();
+            // o PC tem que desligar: o celular não pode ficar com o código na tela
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            read_json::<Hs>(&mut s).is_err_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof || e.kind() == std::io::ErrorKind::ConnectionReset)
+        });
+        let sh = pc(&[]);
+        let ann = lumicam_proto::Announce { v: 2, id: "z".into(), name: "cel z".into(), port, pairing: true };
+        sh.send(Cmd::PairWith(Found { ann, ip: "127.0.0.81".parse().unwrap() }));
+        until("conectar", &sh, |s| matches!(s.pair, PairState::Connecting(_)));
+        sh.send(Cmd::PairCancel);
+        until("cancelar", &sh, |s| s.pair == PairState::Idle);
+        assert!(slow.join().unwrap(), "a conexão do pareamento cancelado ficou aberta");
+        assert_eq!(sh.status().pair, PairState::Idle, "o pareamento cancelado voltou para a tela");
         sh.send(Cmd::Quit);
     }
 

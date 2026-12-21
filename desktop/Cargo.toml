@@ -1,6 +1,6 @@
 [package]
 name = "lumicam"
-version = "2.3.0"  # só o app do PC; o APK segue a versão do workspace
+version = "2.4.0"  # só o app do PC; o APK segue a versão do workspace
 edition.workspace = true
 license.workspace = true
 publish = false
@@ -21,7 +21,6 @@ hex = "0.4"
 sha2 = "0.10"
 if-addrs = "0.13"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
-tract-onnx = "0.21"
 windows-sys = { version = "0.60", features = [
   "Win32_Foundation",
   "Win32_Security",
@@ -34,7 +33,6 @@ windows-sys = { version = "0.60", features = [
   "Win32_System_Threading",
   "Win32_UI_WindowsAndMessaging",
   "Win32_UI_Shell",
-  "Win32_Graphics_Dwm",
   "Win32_System_Com",
   "Win32_System_Registry",
 ] }
@@ -51,6 +49,10 @@ windows = { version = "0.62", features = [
 ] }
 egui-phosphor = "0.10.0"
 rfd = "0.15"
+
+[dev-dependencies]
+# gabarito do recorte por IA: o `nn.rs` tem que dar a mesma máscara (não entra no programa)
+tract-onnx = "0.21"
 
 [build-dependencies]
 winresource = "0.1"

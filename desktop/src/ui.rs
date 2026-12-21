@@ -19,7 +19,7 @@ use eframe::egui::{
 };
 use egui_phosphor::regular as ic;
 use lumicam_proto::{CamInfo, LiveCfg};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const TITLE: &str = "Lumicam";
@@ -78,8 +78,49 @@ fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
 }
 
-pub fn run(sh: Arc<Shared>, hidden: bool) -> eframe::Result {
-    sh.ui_visible.store(!hidden, Ordering::Relaxed);
+/// Thread da interface: é nela que a janela abre, e é ela que `show_window` acorda.
+static UI_THREAD: AtomicU32 = AtomicU32::new(0);
+
+/// O que a janela deixa guardado enquanto está fechada: aba, código digitado, tamanho e lugar.
+#[derive(Default)]
+struct Kept {
+    app: Option<App>,
+    place: Option<windows_sys::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT>,
+}
+
+/// Cuida da janela até o programa sair. Na bandeja não existe janela: aberta, ela segura dezenas
+/// de MB do OpenGL e do driver de vídeo, mesmo sem desenhar nada.
+pub fn run(sh: &Arc<Shared>) -> eframe::Result {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId, SetProcessWorkingSetSize};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DispatchMessageW, GetMessageW, PeekMessageW, TranslateMessage, MSG, PM_NOREMOVE};
+    // SAFETY: MSG é só números e ponteiros; zerada é um valor válido
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    // esta chamada cria a fila de mensagens da thread; sem ela, o aviso de abrir se perderia
+    unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE) };
+    UI_THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
+    let kept = Arc::new(Mutex::new(Kept::default()));
+    while !sh.quitting.load(Ordering::SeqCst) {
+        if sh.ui_visible.load(Ordering::SeqCst) {
+            let r = open(sh, &kept);
+            *sh.ctx.lock().unwrap() = None;
+            sh.preview.lock().unwrap().1 = Vec::new();
+            // o driver do OpenGL não devolve o que reservou (~75 MB na NVIDIA) enquanto o programa
+            // vive; isto tira da RAM as páginas paradas, e as que estão em uso voltam sozinhas
+            unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) };
+            r?;
+        } else if unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
+            // sem isto, um aviso do Windows para todas as janelas ficaria esperando esta thread
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Abre a janela e só volta quando ela fecha.
+fn open(sh: &Arc<Shared>, kept: &Arc<Mutex<Kept>>) -> eframe::Result {
     let img = image::load_from_memory(include_bytes!("../assets/icon.png")).expect("icon.png").to_rgba8();
     let (w, h) = img.dimensions();
     let icon = egui::IconData { rgba: img.into_raw(), width: w, height: h };
@@ -88,19 +129,95 @@ pub fn run(sh: Arc<Shared>, hidden: bool) -> eframe::Result {
             .with_title(TITLE)
             .with_inner_size([1200.0, 740.0])
             .with_min_inner_size([1000.0, 640.0])
-                        .with_icon(Arc::new(icon)),
+            .with_icon(Arc::new(icon)),
         centered: true,
         ..Default::default()
     };
+    let (sh, kept) = (sh.clone(), kept.clone());
     eframe::run_native(
         TITLE,
         options,
         Box::new(move |cc| {
-            setup_style(&cc.egui_ctx);
-            let _ = sh.ctx.set(cc.egui_ctx.clone());
-            Ok(Box::new(App::new(sh, &cc.egui_ctx)))
+            let ctx = &cc.egui_ctx;
+            setup_style(ctx);
+            let (app, place) = {
+                let mut k = kept.lock().unwrap();
+                (k.app.take(), k.place)
+            };
+            if let Some(p) = place {
+                restore_place(ctx, p);
+            }
+            let app = match app {
+                Some(mut a) => {
+                    a.logo = logo(ctx);
+                    a.closing = false;
+                    a
+                }
+                None => App::new(sh.clone(), ctx),
+            };
+            *sh.ctx.lock().unwrap() = Some(ctx.clone());
+            Ok(Box::new(Window { app: Some(app), kept }))
         }),
     )
+}
+
+/// A janela aberta. Ao fechar, devolve o estado para a próxima vez.
+struct Window {
+    app: Option<App>,
+    kept: Arc<Mutex<Kept>>,
+}
+
+impl eframe::App for Window {
+    fn clear_color(&self, _v: &egui::Visuals) -> [f32; 4] {
+        [BG.r() as f32 / 255.0, BG.g() as f32 / 255.0, BG.b() as f32 / 255.0, 1.0]
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(a) = &mut self.app {
+            a.update(ctx);
+            if !a.sh.ui_visible.load(Ordering::Relaxed) {
+                self.kept.lock().unwrap().place = place();
+            }
+        }
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        if let Some(mut a) = self.app.take() {
+            // a textura é da janela que fechou
+            a.tex = None;
+            a.tex_seq = 0;
+            self.kept.lock().unwrap().app = Some(a);
+        }
+    }
+}
+
+fn place() -> Option<windows_sys::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, WINDOWPLACEMENT};
+    // SAFETY: WINDOWPLACEMENT é só números; `length` é preenchido antes do uso
+    let mut p: WINDOWPLACEMENT = unsafe { std::mem::zeroed() };
+    p.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+    (unsafe { GetWindowPlacement(own_window(), &mut p) } != 0).then_some(p)
+}
+
+/// Mesmo lugar e tamanho de antes. Se o monitor saiu, o próprio Windows traz a janela para a tela.
+fn restore_place(ctx: &egui::Context, mut p: windows_sys::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowPlacement, SW_HIDE, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, WPF_RESTORETOMAXIMIZED};
+    let max = p.showCmd == SW_SHOWMAXIMIZED as u32 || (p.showCmd == SW_SHOWMINIMIZED as u32 && p.flags & WPF_RESTORETOMAXIMIZED != 0);
+    // o eframe mostra a janela depois do primeiro quadro
+    p.showCmd = SW_HIDE as u32;
+    p.flags = 0;
+    unsafe { SetWindowPlacement(own_window(), &p) };
+    if max {
+        ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+    }
+}
+
+fn logo(ctx: &egui::Context) -> TextureHandle {
+    let img = image::load_from_memory(include_bytes!("../assets/icon.png")).expect("icon").to_rgba8();
+    let (w, h) = img.dimensions();
+    ctx.load_texture("logo", ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &img.into_raw()), TextureOptions::LINEAR)
 }
 
 fn setup_style(ctx: &egui::Context) {
@@ -182,10 +299,8 @@ enum Tab {
 
 struct App {
     sh: Arc<Shared>,
-    /// a janela já foi escondida de fato (em `hide_native`)
-    hidden: bool,
-    /// quadros desenhados (o eframe mostra a janela à força depois do primeiro)
-    frames: u64,
+    /// o próprio programa mandou fechar esta janela (não foi o X)
+    closing: bool,
     tex: Option<TextureHandle>,
     logo: TextureHandle,
     tex_seq: u64,
@@ -209,18 +324,7 @@ struct App {
 
 impl App {
     fn new(sh: Arc<Shared>, ctx: &egui::Context) -> App {
-        let img = image::load_from_memory(include_bytes!("../assets/icon.png")).expect("icon").to_rgba8();
-        let (w, h) = img.dimensions();
-        let logo = ctx.load_texture("logo", ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &img.into_raw()), TextureOptions::LINEAR);
         let c = sh.cfg();
-        // com --tray: camufla antes do primeiro quadro (o eframe mostra a janela à força depois
-        // dele); o `update` minimiza em seguida
-        if !sh.ui_visible.load(Ordering::Relaxed) {
-            let h = own_window();
-            if !h.is_null() {
-                cloak(h, true);
-            }
-        }
         let pair_open = c.device.is_none() && c.mode == Mode::Wifi;
         if pair_open {
             sh.send(Cmd::Scan);
@@ -229,11 +333,10 @@ impl App {
             bitrate_mbps: c.bitrate as f32 / 1e6,
             tab: if pair_open { Tab::Phone } else { Tab::Camera },
             sh,
+            closing: false,
             tex: None,
-            logo,
+            logo: logo(ctx),
             tex_seq: 0,
-            hidden: false,
-            frames: 0,
             pair_open,
             forget_confirm: None,
             upd_modal: false,
@@ -447,96 +550,18 @@ fn own_window() -> windows_sys::Win32::Foundation::HWND {
     found
 }
 
-/// Camufla a janela (DWM) e a minimiza, em vez de escondê-la.
-///
-/// Por quê: o eframe 0.32 entra em modo de giro contínuo (`ControlFlow::Poll`) a cada pedido
-/// de redesenho e só sai dele quando a janela pinta. Uma janela escondida (`SW_HIDE`) nunca
-/// pinta, então qualquer pedido que chegue depois (perder o foco, o X) deixava o app a 100%
-/// de um núcleo. Camuflada, ela continua "visível" para o Windows: pinta, o laço volta a
-/// esperar, e mesmo assim some da tela, da barra de tarefas e do Alt+Tab.
-fn cloak(h: windows_sys::Win32::Foundation::HWND, on: bool) {
-    use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
-    let v: i32 = on as i32;
-    unsafe {
-        DwmSetWindowAttribute(h, DWMWA_CLOAK as u32, &v as *const i32 as *const _, 4);
-    }
-}
-
-/// Tira ou devolve o botão da janela na barra de tarefas (`ITaskbarList`). Camuflada, a
-/// janela some da tela mas o botão ficava lá, com o app só na bandeja.
-fn taskbar_tab(h: windows_sys::Win32::Foundation::HWND, on: bool) {
-    use std::ffi::c_void;
-    use windows_sys::core::GUID;
-    use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
-    const CLSID_TASKBAR_LIST: GUID = GUID::from_u128(0x56fdf344_fd6d_11d0_958a_006097c9a090);
-    const IID_ITASKBAR_LIST: GUID = GUID::from_u128(0x56fdf342_fd6d_11d0_958a_006097c9a090);
-    #[repr(C)]
-    struct Vtbl {
-        _query_interface: usize,
-        _add_ref: usize,
-        release: unsafe extern "system" fn(*mut c_void) -> u32,
-        hr_init: unsafe extern "system" fn(*mut c_void) -> i32,
-        add_tab: unsafe extern "system" fn(*mut c_void, HWND) -> i32,
-        delete_tab: unsafe extern "system" fn(*mut c_void, HWND) -> i32,
-    }
-    if h.is_null() {
-        return;
-    }
-    unsafe {
-        // já iniciado nesta thread (o winit inicia na principal): devolve S_FALSE, tudo bem
-        CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
-        let mut p: *mut c_void = std::ptr::null_mut();
-        if CoCreateInstance(&CLSID_TASKBAR_LIST, std::ptr::null_mut(), CLSCTX_INPROC_SERVER, &IID_ITASKBAR_LIST, &mut p) < 0 || p.is_null() {
-            return;
-        }
-        let vt = &**(p as *mut *const Vtbl);
-        if (vt.hr_init)(p) >= 0 {
-            if on {
-                (vt.add_tab)(p, h);
-            } else {
-                (vt.delete_tab)(p, h);
-            }
-        }
-        (vt.release)(p);
-    }
-}
-
-fn hide_native(ctx: &egui::Context, sh: &Arc<Shared>) {
-    let h = own_window();
-    if !h.is_null() {
-        cloak(h, true);
-    }
-    // minimizada, ela devolve o foco do teclado para outra janela. Pelo egui (e não por
-    // ShowWindow direto, no meio da pintura): assim o winit sabe do estado e não desfaz.
-    ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
-    // o botão da barra sai depois que a janela minimizou (minimizar põe ele de volta)
-    let (sh, hw) = (sh.clone(), h as usize);
-    std::thread::spawn(move || {
-        for _ in 0..3 {
-            std::thread::sleep(std::time::Duration::from_millis(250));
-            if sh.ui_visible.load(Ordering::Relaxed) {
-                return;
-            }
-            taskbar_tab(hw as _, false);
-        }
-    });
-}
-
 pub fn show_window(sh: &Arc<Shared>) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_NULL};
     sh.set_visible(true);
-    let h = own_window();
-    if !h.is_null() {
-        cloak(h, false);
-        taskbar_tab(h, true);
-    }
-    // restaurar e dar o foco pelo egui (o winit guarda se a janela está minimizada; mexer
-    // direto pelo Windows deixava esse estado errado e a janela voltava a minimizar)
-    if let Some(c) = sh.ctx.get() {
+    if let Some(c) = sh.window() {
+        // já aberta: restaura e dá o foco pelo egui (o winit guarda se ela está minimizada; mexer
+        // direto pelo Windows deixava esse estado errado e a janela voltava a minimizar)
         c.send_viewport_cmd(ViewportCommand::Minimized(false));
         c.send_viewport_cmd(ViewportCommand::Focus);
         c.request_repaint();
     }
+    // fechada: acorda a thread da interface, que abre
+    unsafe { PostThreadMessageW(UI_THREAD.load(Ordering::SeqCst), WM_NULL, 0, 0) };
 }
 
 fn timecode(secs: u64) -> String {
@@ -548,35 +573,22 @@ fn timecode(secs: u64) -> String {
     }
 }
 
-impl eframe::App for App {
-    fn clear_color(&self, _v: &egui::Visuals) -> [f32; 4] {
-        [BG.r() as f32 / 255.0, BG.g() as f32 / 255.0, BG.b() as f32 / 255.0, 1.0]
-    }
-
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if ctx.input(|i| i.viewport().close_requested()) && !self.sh.quitting.load(Ordering::SeqCst) {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.sh.ui_visible.store(false, Ordering::Relaxed);
+impl App {
+    fn update(&mut self, ctx: &egui::Context) {
+        // o X fecha a janela, não o programa: ele continua na bandeja
+        if ctx.input(|i| i.viewport().close_requested()) {
+            // se mandaram mostrar de novo enquanto ela fechava, `run` abre outra em seguida
+            if !self.closing {
+                self.sh.ui_visible.store(false, Ordering::Relaxed);
+            }
+            return;
         }
-        // escondida na bandeja ou minimizada: não pede prévia nem redesenho (antes ela se
-        // redesenhava sem parar mesmo invisível)
         let visible = self.sh.ui_visible.load(Ordering::Relaxed);
-        if visible {
-            self.hidden = false;
-        }
-        // Esconder pelo próprio Windows (ver `hide_native`); o Visible(false) do egui faria o
-        // eframe girar sem parar. Escondida, a janela não monta nada: qualquer elemento na
-        // tela (cursor piscando, animação) pedia outro quadro, e a janela fechada no X
-        // continuava gastando ~8% de um núcleo.
-        self.frames += 1;
         if !visible {
-            if !self.hidden && self.frames > 2 {
-                hide_native(ctx, &self.sh);
-                self.hidden = true;
-            }
-            if self.hidden {
-                return;
-            }
+            self.closing = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            ctx.request_repaint();
+            return;
         }
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         let shown = visible && !minimized;
@@ -1963,7 +1975,7 @@ mod tests {
         fn frame(&mut self, events: Vec<egui::Event>) -> Vec<(String, Rect)> {
             let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 640.0))), events, ..Default::default() };
             let app = &mut self.app;
-            let out = self.ctx.run(input, |ctx| eframe::App::update(app, ctx, &mut eframe::Frame::_new_kittest()));
+            let out = self.ctx.run(input, |ctx| app.update(ctx));
             let mut v = Vec::new();
             for s in &out.shapes {
                 if let egui::Shape::Text(t) = &s.shape {
@@ -1971,6 +1983,14 @@ mod tests {
                 }
             }
             v
+        }
+
+        /// Um quadro em que o Windows avisa que a janela vai fechar.
+        fn close_frame(&mut self) {
+            let mut input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 640.0))), ..Default::default() };
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+            let app = &mut self.app;
+            let _ = self.ctx.run(input, |ctx| app.update(ctx));
         }
 
         fn rects(&mut self, text: &str) -> Vec<Rect> {
@@ -2066,5 +2086,24 @@ mod tests {
         let name = w.rects("Celular com um nome").into_iter().filter(|r| r.left() > 1000.0 - PANEL_W).last().unwrap();
         let forget = w.rects(t("ph.forget")).into_iter().last().unwrap();
         assert!(name.right() < forget.left(), "{name:?} x {forget:?}");
+    }
+
+    #[test]
+    fn close_button_hides_to_the_tray() {
+        let mut w = Win::new(Tab::Camera);
+        w.frame(vec![]);
+        w.close_frame();
+        assert!(!w.sh.ui_visible.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn showing_again_while_it_closes_wins() {
+        let mut w = Win::new(Tab::Camera);
+        w.frame(vec![]);
+        w.sh.set_visible(false);
+        w.frame(vec![]);
+        w.sh.set_visible(true);
+        w.close_frame();
+        assert!(w.sh.ui_visible.load(Ordering::Relaxed), "a última ordem foi mostrar");
     }
 }

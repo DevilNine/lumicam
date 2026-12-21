@@ -14,6 +14,7 @@ mod hwdec;
 mod i18n;
 mod look;
 mod net;
+mod nn;
 mod shortcut;
 mod tray;
 mod ui;
@@ -32,13 +33,44 @@ use std::time::Duration;
 /// (Hyper-V/WSL, mudam a cada reinício) e um bind recusado fazia o app achar que já estava aberto.
 const MUTEX_NAME: &str = r"Local\LumicamInstance";
 const PIPE_NAME: &str = r"\\.\pipe\Lumicam";
-static LOG: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
+static LOG: OnceLock<Mutex<Option<LogFile>>> = OnceLock::new();
+
+/// Registro com limite: um erro que se repete por dias não pode encher o disco. Ao passar do
+/// limite, o arquivo vira `lumicam-antigo.log` (só um) e outro começa.
+struct LogFile {
+    file: std::fs::File,
+    path: std::path::PathBuf,
+    len: u64,
+}
+const LOG_MAX: u64 = 2 << 20;
+
+impl LogFile {
+    fn new(path: std::path::PathBuf, append: bool) -> std::io::Result<LogFile> {
+        let file = if append { std::fs::OpenOptions::new().append(true).create(true).open(&path)? } else { std::fs::File::create(&path)? };
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok(LogFile { file, path, len })
+    }
+
+    fn write(&mut self, line: &str) {
+        if self.len + line.len() as u64 > LOG_MAX {
+            let _ = std::fs::rename(&self.path, self.path.with_file_name("lumicam-antigo.log"));
+            // se não der para começar outro, para de escrever em vez de crescer sem fim
+            match LogFile::new(self.path.clone(), false) {
+                Ok(l) => *self = l,
+                Err(_) => return,
+            }
+        }
+        if self.file.write_all(line.as_bytes()).is_ok() {
+            self.len += line.len() as u64;
+        }
+    }
+}
 
 pub fn log(msg: &str) {
     let line = format!("{} {msg}\n", now_hms());
     if let Some(m) = LOG.get() {
         if let Some(f) = m.lock().unwrap().as_mut() {
-            let _ = f.write_all(line.as_bytes());
+            f.write(&line);
         }
     }
     telemetry::log_line(&line);
@@ -65,20 +97,24 @@ pub fn boost_thread() {
 
 /// Abre o log; se o arquivo estiver preso (outro processo, antivírus), usa um nome com o PID
 /// em vez de rodar o app inteiro sem log.
-fn open_log(dir: &std::path::Path, append: bool) -> Option<std::fs::File> {
+fn open_log(dir: &std::path::Path, append: bool) -> Option<LogFile> {
     // depois de uma atualização, continua o registro da versão anterior (o que aconteceu na
     // troca fica junto)
-    let main = if append { std::fs::OpenOptions::new().append(true).create(true).open(dir.join("lumicam.log")) } else { std::fs::File::create(dir.join("lumicam.log")) };
-    main
-        .or_else(|_| std::fs::File::create(dir.join(format!("lumicam-{}.log", std::process::id()))))
+    LogFile::new(dir.join("lumicam.log"), append)
+        .or_else(|_| LogFile::new(dir.join(format!("lumicam-{}.log", std::process::id())), false))
         .ok()
 }
 
 fn now_hms() -> String {
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    // horário de Brasília (UTC-3), sem dependência extra
-    let s = (t as i64 - 3 * 3600).rem_euclid(86400);
-    format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    #[link(name = "kernel32")]
+    extern "system" {
+        /// SYSTEMTIME: ano, mês, dia da semana, dia, hora, minuto, segundo, milissegundo
+        fn GetLocalTime(t: *mut [u16; 8]);
+    }
+    let mut t = [0u16; 8];
+    // SAFETY: SYSTEMTIME são 8 WORDs seguidas
+    unsafe { GetLocalTime(&mut t) };
+    format!("{:02}:{:02}:{:02}", t[4], t[5], t[6])
 }
 
 /// Desligar: sempre fecha, mesmo se algo travar (cão de guarda de 4 s).
@@ -240,6 +276,8 @@ pub fn i18n_err(e: &str) -> String {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // mensagens de antes de ler a configuração (cópias elevadas): no idioma do Windows
+    i18n::set("auto");
     // cópia aberta como administrador só para instalar/remover a câmera do Windows
     if args.iter().any(|a| a == "--install-camera") {
         std::process::exit(match vcam::install_elevated() {
@@ -251,8 +289,9 @@ fn main() {
         });
     }
     // cópia elevada do atualizador: troca o .exe em Program Files
-    if let Some(new) = args.iter().position(|a| a == "--apply-update").and_then(|i| args.get(i + 1)) {
-        std::process::exit(match update::apply_elevated(std::path::Path::new(new)) {
+    if let Some(i) = args.iter().position(|a| a == "--apply-update") {
+        let arg = |k: usize| args.get(i + k).map(String::as_str).unwrap_or_default();
+        std::process::exit(match update::apply_elevated(std::path::Path::new(arg(1)), arg(2)) {
             Ok(()) => 0,
             Err(e) => {
                 message_box(&e);
@@ -306,10 +345,12 @@ fn main() {
     let shm = match vcam::Shm::create() {
         Ok(s) => s,
         Err(e) => {
-            message_box(&format!("Não consegui preparar a câmera virtual:\n{e}"));
+            message_box(&i18n::tf("app.camera_err", &[&e]));
             return;
         }
     };
+    // --tray: começa escondido na bandeja (iniciar com o Windows, testes)
+    sh.ui_visible.store(!args.iter().any(|a| a == "--tray"), Ordering::Relaxed);
     let vtx = video::spawn(sh.clone(), shm);
     core::spawn(sh.clone(), rx, vtx);
 
@@ -337,15 +378,54 @@ fn main() {
     heavy::spawn_watch(sh.clone());
     tray::spawn(sh.clone());
     if config::profile().is_none() {
+        update::clean_downloads();
         update::spawn_auto(sh.clone());
     }
     telemetry::spawn(sh.clone());
 
-    // --tray: começa escondido na bandeja (iniciar com o Windows, testes)
-    let hidden = args.iter().any(|a| a == "--tray");
-    if let Err(e) = ui::run(sh.clone(), hidden) {
+    if let Err(e) = ui::run(&sh) {
         log(&format!("janela: {e}"));
     }
     quit(&sh);
     std::thread::sleep(Duration::from_secs(5));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_does_not_grow_forever() {
+        let d = std::env::temp_dir().join(format!("lumicam-log-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let mut l = open_log(&d, false).unwrap();
+        let line = format!("{}\n", "x".repeat(1023));
+        for _ in 0..5000 {
+            l.write(&line);
+        }
+        l.write("fim\n");
+        let len = |n: &str| std::fs::metadata(d.join(n)).unwrap().len();
+        assert!(len("lumicam.log") <= LOG_MAX && len("lumicam-antigo.log") <= LOG_MAX);
+        assert!(std::fs::read_to_string(d.join("lumicam.log")).unwrap().ends_with("fim\n"));
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
+        drop(l);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A hora do registro é a do relógio do Windows, em qualquer fuso.
+    #[test]
+    fn log_uses_the_windows_clock() {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetTimeZoneInformation(t: *mut [i32; 43]) -> u32;
+        }
+        let secs = |s: &str| s.split(':').fold(0i64, |a, p| a * 60 + p.parse::<i64>().unwrap());
+        let mut z = [0i32; 43];
+        // SAFETY: TIME_ZONE_INFORMATION tem 172 bytes; UTC = hora local + desvio, em minutos
+        let kind = unsafe { GetTimeZoneInformation(&mut z) };
+        let bias = z[0] + if kind == 2 { z[42] } else { z[21] };
+        let utc = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let diff = (utc - bias as i64 * 60 - secs(&now_hms())).rem_euclid(86400);
+        assert!(diff <= 1 || diff >= 86398, "diferença de {diff} s");
+    }
 }
