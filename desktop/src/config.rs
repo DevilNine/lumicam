@@ -166,9 +166,22 @@ impl AppConfig {
                 std::io::Write::write_all(&mut f, &b)?;
                 f.sync_all()
             });
-            if written.is_ok() {
-                let _ = std::fs::rename(&tmp, d.join("config.json"));
+            if written.is_ok() && std::fs::rename(&tmp, d.join("config.json")).is_ok() {
+                self.revoke_in_backup(d, &b);
             }
+        }
+    }
+
+    /// Celular esquecido, ou com chave nova, não pode voltar pela cópia de segurança.
+    fn revoke_in_backup(&self, d: &std::path::Path, now: &[u8]) {
+        let bak = d.join("config.bak");
+        let Some(old) = std::fs::read(&bak).ok().and_then(|b| AppConfig::parse(&b)) else { return };
+        let valid = |o: &PairedDevice| self.devices.iter().any(|x| x.id == o.id && x.key_protected == o.key_protected);
+        if !old.devices.iter().all(valid) {
+            if std::fs::write(&bak, now).is_err() {
+                let _ = std::fs::remove_file(&bak);
+            }
+            let _ = std::fs::remove_file(d.join("config-corrompido.json"));
         }
     }
 
@@ -386,6 +399,27 @@ mod tests {
             assert_eq!(ids(&AppConfig::read_from(&d)), ["a"]);
             let _ = std::fs::remove_dir_all(&d);
         }
+    }
+
+    /// Esquecido é esquecido: nem um arquivo estragado depois traz o celular ou a chave de volta.
+    #[test]
+    fn forgotten_phone_does_not_come_back_from_the_backup() {
+        let d = std::env::temp_dir().join(format!("lumicam-esquecer-{}", std::process::id()));
+        let mut c = AppConfig::default();
+        c.add_device(dev("a", "k1"));
+        c.add_device(dev("b", "k1"));
+        c.save_to(&d);
+        AppConfig::read_from(&d);
+        std::fs::write(d.join("config-corrompido.json"), b"{").unwrap();
+        c.forget("a");
+        c.add_device(dev("b", "k2"));
+        c.save_to(&d);
+        assert!(!d.join("config-corrompido.json").exists());
+        std::fs::write(d.join("config.json"), b"{").unwrap();
+        let back = AppConfig::read_from(&d);
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(ids(&back), ["b"]);
+        assert_eq!(back.devices[0].key_protected, dev("b", "k2").key_protected);
     }
 
     #[test]
