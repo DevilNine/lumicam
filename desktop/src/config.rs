@@ -114,7 +114,7 @@ impl AppConfig {
     pub fn load() -> AppConfig {
         let p = dir().join("config.json");
         // o app se chamava Lente até a 2.0: traz a configuração antiga uma vez
-        if !p.exists() && profile().is_none() {
+        if !p.exists() && !dir().join("config.bak").exists() && profile().is_none() {
             if let Some(old) = std::env::var_os("APPDATA").map(|b| PathBuf::from(b).join("Lente").join("config.json")) {
                 if old.exists() {
                     let _ = std::fs::create_dir_all(dir());
@@ -150,7 +150,12 @@ impl AppConfig {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return AppConfig::default(),
             Err(e) => crate::log(&format!("config.json: {e}")),
         }
-        std::fs::read(&bak).ok().and_then(|b| AppConfig::parse(&b)).unwrap_or_default()
+        let Some(c) = std::fs::read(&bak).ok().and_then(|b| AppConfig::parse(&b)) else { return AppConfig::default() };
+        // o arquivo ruim saiu do lugar: sem gravar já, a próxima abertura não acharia nada
+        if !p.exists() {
+            c.save_to(d);
+        }
+        c
     }
 
     pub fn save(&self) {
@@ -420,6 +425,21 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
         assert_eq!(ids(&back), ["b"]);
         assert_eq!(back.devices[0].key_protected, dev("b", "k2").key_protected);
+    }
+
+    /// Recuperou pela cópia e fechou sem mexer em nada: na próxima vez os celulares continuam lá.
+    #[test]
+    fn recovered_config_survives_the_next_start() {
+        let d = std::env::temp_dir().join(format!("lumicam-recupera-{}", std::process::id()));
+        let mut c = AppConfig::default();
+        c.add_device(dev("a", "k1"));
+        c.save_to(&d);
+        AppConfig::read_from(&d);
+        std::fs::write(d.join("config.json"), b"{").unwrap();
+        AppConfig::read_from(&d);
+        let again = AppConfig::read_from(&d);
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(ids(&again), ["a"]);
     }
 
     #[test]
