@@ -1082,18 +1082,23 @@ mod tests {
             let mut f = frame.clone();
             let t = std::time::Instant::now();
             fx.apply(cfg, &mut f);
-            (t.elapsed().as_millis(), f)
+            (t.elapsed(), f)
         };
-        let (usual, flat) = (0..5).map(|_| step(&cfg)).min_by_key(|r| r.0).unwrap();
+        let flat = step(&cfg).1;
         cfg.bg_image = p.to_string_lossy().into();
-        let (first, _) = step(&cfg);
+        let t = std::time::Instant::now();
+        assert!(load_bg(&cfg.bg_image).is_some());
+        let load = t.elapsed();
+        let (first, out) = step(&cfg);
         let t = std::time::Instant::now();
         while step(&cfg).1 == flat {
             assert!(t.elapsed().as_secs() < 20, "a imagem de fundo não apareceu");
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         let _ = std::fs::remove_file(&p);
-        assert!(first < usual + 60, "segurou o vídeo por {first} ms (normal: {usual} ms)");
+        // comparado com a própria leitura: uma máquina lenta atrasa as duas
+        assert!(out == flat, "o quadro esperou a imagem de fundo");
+        assert!(first < load, "segurou o vídeo por {first:?} (ler a imagem leva {load:?})");
     }
 
     #[test]
