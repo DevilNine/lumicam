@@ -20,7 +20,7 @@ pub enum VIn {
 }
 
 /// Sem vídeo chegando por este tempo (pausado, celular fora), solta o decodificador e os efeitos.
-const IDLE: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 5000 });
+const IDLE: Duration = Duration::from_millis(if cfg!(test) { 2000 } else { 5000 });
 
 pub const PREVIEW_W: usize = 640;
 pub const PREVIEW_H: usize = 360;
@@ -622,15 +622,16 @@ mod tests {
         let wait = |what: &str, f: &dyn Fn() -> bool| {
             let t = Instant::now();
             while !f() {
-                assert!(t.elapsed() < Duration::from_secs(8), "não aconteceu: {what}");
+                assert!(t.elapsed() < Duration::from_secs(20), "não aconteceu: {what}");
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
         let play = || video.iter().for_each(|v| tx.send(VIn::Frame(v.clone())).unwrap());
         tx.send(VIn::Reset).unwrap();
         play();
+        // antes da imagem: numa máquina lenta ela pode ficar pronta só depois de soltar
+        wait("abrir", &|| sh.video_open.load(Ordering::Relaxed));
         wait("chegar imagem", &|| sh.frames.load(Ordering::Relaxed) > 0);
-        assert!(sh.video_open.load(Ordering::Relaxed));
         assert!(!sh.need_key.load(Ordering::Relaxed));
         wait("soltar", &|| !sh.video_open.load(Ordering::Relaxed));
         let n = sh.frames.load(Ordering::Relaxed);
