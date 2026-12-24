@@ -5,7 +5,18 @@
 //! janela; mensagens de estado já mostradas mudam na próxima atualização.
 use std::sync::atomic::{AtomicU8, Ordering};
 
+#[cfg(not(test))]
 static LANG: AtomicU8 = AtomicU8::new(0);
+// os testes rodam juntos: o idioma de um não pode mudar o texto que o outro procura
+#[cfg(test)]
+thread_local!(static LANG: AtomicU8 = const { AtomicU8::new(0) });
+
+fn slot<R>(f: impl FnOnce(&AtomicU8) -> R) -> R {
+    #[cfg(not(test))]
+    return f(&LANG);
+    #[cfg(test)]
+    LANG.with(f)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Lang {
@@ -19,11 +30,11 @@ pub fn set(code: &str) {
         "en" => Lang::En,
         _ => system(),
     };
-    LANG.store(if l == Lang::Pt { 0 } else { 1 }, Ordering::Relaxed);
+    slot(|s| s.store(if l == Lang::Pt { 0 } else { 1 }, Ordering::Relaxed));
 }
 
 pub fn lang() -> Lang {
-    if LANG.load(Ordering::Relaxed) == 0 {
+    if slot(|s| s.load(Ordering::Relaxed)) == 0 {
         Lang::Pt
     } else {
         Lang::En
@@ -319,7 +330,7 @@ const STRINGS: &[(&str, &str, &str)] = &[
     ("tel.skipped", "{} quadros pulados para ficar em tempo real", "{} frames skipped to stay real-time"),
     // ---- app --------------------------------------------------------------------------------
     ("app.language", "Idioma", "Language"),
-    ("app.lang.auto", "Automático", "Automatic"),
+    ("app.lang.auto", "Auto", "Auto"),
     ("app.wincam", "Câmera do Windows", "Windows camera"),
     ("app.wincam_ok", "\"{}\" disponível nos apps", "\"{}\" available to apps"),
     ("app.wincam_missing", "A câmera do Windows ainda não foi instalada.", "The Windows camera isn't installed yet."),
@@ -327,7 +338,7 @@ const STRINGS: &[(&str, &str, &str)] = &[
     ("app.wincam_install_tip", "Pede permissão de administrador uma vez para registrar a câmera no Windows 11.", "Asks for administrator permission once to register the camera with Windows 11."),
     ("app.wincam_installing", "Instalando…", "Installing…"),
     ("app.wincam_needs11", "Precisa do Windows 11.", "Requires Windows 11."),
-    ("app.log", "Abrir pasta do registro", "Open log folder"),
+    ("app.log", "Pasta do registro", "Open log folder"),
     ("app.about", "Sobre", "About"),
     ("app.about_desc", "Lumicam é livre e de código aberto (MIT).", "Lumicam is free and open source (MIT)."),
     ("app.repo", "Código no GitHub", "Source on GitHub"),

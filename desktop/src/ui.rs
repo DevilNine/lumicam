@@ -417,28 +417,52 @@ fn toggle_row(ui: &mut Ui, label: &str, tip: Option<&str>, on: &mut bool) -> boo
     row(ui, label, tip, |ui| ui.with_layout(Layout::right_to_left(Align::Center), |ui| toggle(ui, on).changed()).inner)
 }
 
+/// Largura de cada opção do seletor e quantas cabem por linha: todas iguais numa linha só; se uma
+/// não couber na parte dela, cada uma com o seu tamanho; se nem assim, grade de colunas iguais.
+fn segments(avail: f32, gap: f32, need: &[f32]) -> (usize, Vec<f32>) {
+    let n = need.len().max(1);
+    let widest = need.iter().copied().fold(0.0, f32::max);
+    let equal = |cols: usize| (avail - gap * (cols - 1) as f32) / cols as f32;
+    let spare = avail - gap * (n - 1) as f32 - need.iter().sum::<f32>();
+    if equal(n) < widest && spare >= 0.0 {
+        return (n, need.iter().map(|w| w + spare / n as f32).collect());
+    }
+    let fit = (1..=n).rev().find(|&c| equal(c) >= widest).unwrap_or(1);
+    // mesma quantidade de linhas, mais cheias por igual: 5 opções ficam 3 + 2, não 4 + 1
+    let cols = n.div_ceil(n.div_ceil(fit));
+    (cols, vec![equal(cols); n])
+}
+
 /// Seletor lado a lado. Raio do trilho (10) = raio do item (7) + respiro (3).
 fn segmented<T: PartialEq + Clone>(ui: &mut Ui, tag: &str, value: &mut T, opts: &[(T, String)]) -> bool {
+    const GAP: f32 = 2.0;
+    const PAD: f32 = 4.0;
     let mut changed = false;
     Frame::new().fill(WELL).corner_radius(10).inner_margin(Margin::same(3)).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            ui.spacing_mut().button_padding.x = 4.0;
-            let n = opts.len().max(1) as f32;
-            let w = ((ui.available_width() - 2.0 * (n - 1.0)) / n).max(36.0);
-            for (i, (v, label)) in opts.iter().enumerate() {
-                let sel = value == v;
-                let k = ui.ctx().animate_bool_with_time(Id::new((tag, i)), sel, 0.12);
-                let txt = RichText::new(label).color(lerp(DIM, TEXT, k));
-                let b = Button::new(if sel { txt.font(semi(T_BODY)) } else { txt })
-                    .fill(lerp(Color32::TRANSPARENT, RAISED_HOVER, k))
-                    .stroke(Stroke::NONE)
-                    .corner_radius(7)
-                    .min_size(vec2(w, 26.0));
-                if ui.add(b).clicked() && !sel {
-                    *value = v.clone();
-                    changed = true;
-                }
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = vec2(GAP, 0.0);
+            ui.spacing_mut().button_padding.x = PAD;
+            // medida com a letra da opção escolhida, a mais larga: escolher outra não muda nada de lugar
+            let need: Vec<f32> = ui.fonts(|f| opts.iter().map(|(_, l)| f.layout_no_wrap(l.clone(), semi(T_BODY), TEXT).size().x.ceil() + 2.0 * PAD).collect());
+            let (cols, widths) = segments(ui.available_width(), GAP, &need);
+            for (line, chunk) in opts.chunks(cols).enumerate() {
+                ui.horizontal(|ui| {
+                    for (c, (v, label)) in chunk.iter().enumerate() {
+                        let i = line * cols + c;
+                        let sel = value == v;
+                        let k = ui.ctx().animate_bool_with_time(Id::new((tag, i)), sel, 0.12);
+                        let txt = RichText::new(label).color(lerp(DIM, TEXT, k));
+                        let b = Button::new(if sel { txt.font(semi(T_BODY)) } else { txt })
+                            .fill(lerp(Color32::TRANSPARENT, RAISED_HOVER, k))
+                            .stroke(Stroke::NONE)
+                            .corner_radius(7)
+                            .min_size(vec2(widths[i], 26.0));
+                        if ui.add(b).clicked() && !sel {
+                            *value = v.clone();
+                            changed = true;
+                        }
+                    }
+                });
             }
         });
     });
@@ -1315,7 +1339,7 @@ impl App {
         let mut changed = false;
         let outputs = self.outputs.clone();
         row(ui, t("snd.output"), None, |ui| {
-            egui::ComboBox::from_id_salt("saida").selected_text(cur_name).width(ui.available_width()).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("saida").selected_text(cur_name).width(ui.available_width()).truncate().show_ui(ui, |ui| {
                 changed |= ui.selectable_value(&mut dev, String::new(), t("snd.default")).changed();
                 for (id, name) in &outputs {
                     changed |= ui.selectable_value(&mut dev, id.clone(), name).changed();
@@ -1702,17 +1726,17 @@ impl App {
             Frame::new().fill(SURFACE).corner_radius(8).inner_margin(Margin::symmetric(S3 as i8, S2 as i8)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(RichText::new(&f.ann.name).font(semi(T_BODY)));
-                        let h = if f.ann.pairing { t("pair.ready") } else { t("pair.open_app") };
-                        ui.label(RichText::new(format!("{}  ·  {h}", f.ip)).size(T_SMALL).color(if f.ann.pairing { OK } else { DIM }));
-                    });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.add(primary(t("pair.button").into()).min_size(vec2(0.0, CTRL_H))).clicked() {
                             self.code.clear();
                             self.sh.send(Cmd::PairWith(f.clone()));
                         }
+                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.add(egui::Label::new(RichText::new(&f.ann.name).font(semi(T_BODY))).truncate());
+                            let h = if f.ann.pairing { t("pair.ready") } else { t("pair.open_app") };
+                            ui.add(egui::Label::new(RichText::new(format!("{}  ·  {h}", f.ip)).size(T_SMALL).color(if f.ann.pairing { OK } else { DIM })).truncate()).on_hover_text(&f.ann.name);
+                        });
                     });
                 });
             });
@@ -1949,6 +1973,27 @@ mod tests {
         rx: Receiver<Cmd>,
     }
 
+    /// Celular com `n` lentes (a segunda é a frontal) e todos os controles.
+    fn lenses(n: usize) -> Vec<CamInfo> {
+        (0..n)
+            .map(|i| CamInfo {
+                id: i.to_string(),
+                facing: if i == 1 { "front" } else { "back" }.into(),
+                fps: vec![(15, 60)],
+                max_zoom: 8.0,
+                ev_min: -12,
+                ev_max: 12,
+                ev_step: 1.0 / 6.0,
+                flash: true,
+                face: true,
+                framing: true,
+                stabilize: true,
+                bokeh: true,
+                ..Default::default()
+            })
+            .collect()
+    }
+
     fn found(id: &str, name: &str) -> Found {
         Found { ann: lumicam_proto::Announce { v: 2, id: id.into(), name: name.into(), port: 1, pairing: true }, ip: "127.0.0.9".parse().unwrap() }
     }
@@ -1973,16 +2018,48 @@ mod tests {
 
         /// Um quadro na menor janela permitida. Devolve cada texto e onde ele ficou.
         fn frame(&mut self, events: Vec<egui::Event>) -> Vec<(String, Rect)> {
-            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 640.0))), events, ..Default::default() };
-            let app = &mut self.app;
-            let out = self.ctx.run(input, |ctx| app.update(ctx));
             let mut v = Vec::new();
-            for s in &out.shapes {
+            for s in &self.draw(640.0, events) {
                 if let egui::Shape::Text(t) = &s.shape {
                     v.push((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2())));
                 }
             }
             v
+        }
+
+        fn draw(&mut self, height: f32, events: Vec<egui::Event>) -> Vec<egui::epaint::ClippedShape> {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, height))), events, ..Default::default() };
+            let app = &mut self.app;
+            self.ctx.run(input, |ctx| app.update(ctx)).shapes
+        }
+
+        /// O painel da direita inteiro, sem rolagem: nada passa da margem e todos os seletores
+        /// começam e terminam no mesmo lugar.
+        fn check_panel(&mut self, case: &str) {
+            // a borda de 1 px do painel empurra o conteúdo
+            let (left, right) = (1001.0 - PANEL_W + EDGE as f32, 1001.0 - EDGE as f32);
+            self.draw(4000.0, vec![]);
+            self.draw(4000.0, vec![]);
+            let mut tracks = 0;
+            for s in self.draw(4000.0, vec![]) {
+                let r = s.shape.visual_bounding_rect();
+                // só o conteúdo: fora o visor, o cabeçalho, as abas e o fundo do painel
+                if !r.is_positive() || r.left() < 1000.0 - PANEL_W + 2.0 || r.top() < 56.0 + 64.0 {
+                    continue;
+                }
+                let what = match &s.shape {
+                    egui::Shape::Text(t) => t.galley.text().to_string(),
+                    _ => "forma".into(),
+                };
+                assert!(r.left() >= left - 1.0 && r.right() <= right + 1.0, "{case}: {what} fora da margem, {r:?}");
+                if let egui::Shape::Rect(b) = &s.shape {
+                    if b.fill == WELL && b.corner_radius == CornerRadius::same(10) && b.rect.left() > left + 1.0 {
+                        tracks += 1;
+                        assert!((b.rect.left() - (left + LABEL_W + S2)).abs() < 1.0 && (b.rect.right() - right).abs() < 1.0, "{case}: seletor desalinhado, {:?}", b.rect);
+                    }
+                }
+            }
+            assert!(tracks > 0, "{case}: nenhum seletor achado");
         }
 
         /// Um quadro em que o Windows avisa que a janela vai fechar.
@@ -2000,7 +2077,10 @@ mod tests {
 
         fn click(&mut self, text: &str, nth: usize) {
             let all = self.rects(text);
-            let pos = all.get(nth).unwrap_or_else(|| panic!("\"{text}\" não está na tela")).center();
+            self.click_at(all.get(nth).unwrap_or_else(|| panic!("\"{text}\" não está na tela")).center());
+        }
+
+        fn click_at(&mut self, pos: egui::Pos2) {
             let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
             self.frame(vec![egui::Event::PointerMoved(pos)]);
             self.frame(vec![button(true)]);
@@ -2086,6 +2166,68 @@ mod tests {
         let name = w.rects("Celular com um nome").into_iter().filter(|r| r.left() > 1000.0 - PANEL_W).last().unwrap();
         let forget = w.rects(t("ph.forget")).into_iter().last().unwrap();
         assert!(name.right() < forget.left(), "{name:?} x {forget:?}");
+    }
+
+    #[test]
+    fn panel_stays_aligned_with_any_number_of_lenses() {
+        for lang in ["pt", "en"] {
+            i18n::set(lang);
+            for n in [1, 2, 3, 4, 5, 6, 8, 12] {
+                let mut w = Win::new(Tab::Camera);
+                w.sh.set(|s| s.cameras = lenses(n));
+                w.check_panel(&format!("{lang}, {n} lentes"));
+            }
+        }
+    }
+
+    #[test]
+    fn every_tab_stays_inside_the_panel() {
+        for lang in ["pt", "en"] {
+            i18n::set(lang);
+            for (tab, name) in [(Tab::Effects, "Efeitos"), (Tab::Sound, "Som"), (Tab::Phone, "Celular"), (Tab::App, "App")] {
+                for bg in [Bg::None, Bg::Blur, Bg::Image, Bg::Color] {
+                    let mut w = Win::new(tab);
+                    w.app.outputs = vec![("x".into(), LONG.into())];
+                    w.sh.update_cfg(|c| {
+                        c.fx.bg = bg;
+                        c.fx.cutout = if bg == Bg::Color { Cutout::Chroma } else { Cutout::Ai };
+                        c.fx.preset = Preset::Enhance;
+                        c.fx.lut = format!("C:\\{LONG}.cube");
+                        c.audio_device = "x".into();
+                        c.telemetry = true;
+                    });
+                    w.app.pair_open = true;
+                    w.app.forget_confirm = Some("b".into());
+                    w.sh.set(|s| {
+                        s.phase = Phase::Streaming;
+                        s.others = vec![found("b", LONG)];
+                        s.discovered = vec![found("c", LONG)];
+                        s.phone = Some(lumicam_proto::Status { battery: 100, charging: true, temp_c: 45.5, current_ma: -1234, audio: true, audio_drops: 99_999, ..Default::default() });
+                    });
+                    w.check_panel(&format!("{lang}, aba {name}, fundo {bg:?}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn each_lens_button_picks_its_own_lens() {
+        for lang in ["pt", "en"] {
+            i18n::set(lang);
+            for n in [1, 2, 3, 5, 8] {
+                let mut w = Win::new(Tab::Camera);
+                let cams = lenses(n);
+                w.sh.set(|s| s.cameras = cams.clone());
+                // da última para a primeira: cada clique troca de verdade
+                for c in cams.iter().rev() {
+                    let label = camera_label(&cams, c);
+                    w.frame(vec![]);
+                    let r = w.frame(vec![]).into_iter().find(|(s, _)| *s == label).unwrap_or_else(|| panic!("{lang}, {n} lentes: falta {label}")).1;
+                    w.click_at(r.center());
+                    assert_eq!(w.sh.cfg().camera, c.id, "{lang}, {n} lentes: {label}");
+                }
+            }
+        }
     }
 
     #[test]
